@@ -139,10 +139,18 @@ class ClientWakeService : Service() {
             } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             }
-            startForeground(NOTIF_ID, notif, type)
+            runCatching { startForeground(NOTIF_ID, notif, type) }.onFailure {
+                runCatching {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+                }.onFailure {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                }
+            }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val type = if (inCall) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
-            startForeground(NOTIF_ID, notif, type)
+            runCatching { startForeground(NOTIF_ID, notif, type) }.onFailure {
+                startForeground(NOTIF_ID, notif, 0)
+            }
         } else {
             startForeground(NOTIF_ID, notif)
         }

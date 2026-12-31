@@ -494,6 +494,25 @@ private fun SettingsTab(app: ClientApp) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Media Audio Channel (HQ)")
+                        Text(
+                            "Full-quality speaker / Bluetooth A2DP via media volume. Uses phone mic, no earpiece. Applies to next call.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    Switch(
+                        checked = config.mediaAudioMode,
+                        onCheckedChange = { checked ->
+                            app.configStore.update { it.copy(mediaAudioMode = checked) }
+                        },
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text("FCM High-Priority Wake")
                     Switch(
                         checked = config.fcmEnabled,

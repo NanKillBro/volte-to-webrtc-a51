@@ -1,5 +1,7 @@
 package dev.voltewebrtc.client.ui
 
+import android.content.Intent
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
@@ -60,6 +62,7 @@ class CallActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val app = ClientApp.from(this)
+        handleAutoAnswer(intent)
         setContent {
             ClientTheme {
                 val activeCall by app.callController.activeCall.collectAsState()
@@ -67,6 +70,11 @@ class CallActivity : ComponentActivity() {
                     if (activeCall == null) {
                         finish()
                     }
+                }
+                val mediaMode = activeCall?.mediaMode == true
+                LaunchedEffect(mediaMode) {
+                    this@CallActivity.volumeControlStream =
+                        if (mediaMode) AudioManager.STREAM_MUSIC else AudioManager.STREAM_VOICE_CALL
                 }
                 val call = activeCall
                 if (call != null) {
@@ -86,8 +94,22 @@ class CallActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAutoAnswer(intent)
+    }
+
+    private fun handleAutoAnswer(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_AUTO_ANSWER, false) == true) {
+            intent.removeExtra(EXTRA_AUTO_ANSWER)
+            ClientApp.from(this).callController.answerActiveCall()
+        }
+    }
+
     companion object {
         const val EXTRA_CALL_ID = "dev.voltewebrtc.extra.UI_CALL_ID"
+        const val EXTRA_AUTO_ANSWER = "dev.voltewebrtc.extra.AUTO_ANSWER"
     }
 }
 
@@ -151,7 +173,8 @@ private fun CallScreen(
                     color = MaterialTheme.colorScheme.primary,
                 )
                 Text(
-                    text = "ICE: ${call.iceState}${if (call.relayOnly) " (TURN-Only)" else ""}",
+                    text = "ICE: ${call.iceState}${if (call.relayOnly) " (TURN-Only)" else ""}" +
+                        if (call.mediaMode) " · Media audio (HQ)" else "",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -213,15 +236,16 @@ private fun CallScreen(
                             onCheckedChange = {
                                 onSelectRoute(if (speakerOn) AudioRouteOption.EARPIECE else AudioRouteOption.SPEAKER)
                             },
+                            enabled = !call.mediaMode,
                             modifier = Modifier.size(60.dp),
                         ) {
                             Icon(Icons.Default.VolumeUp, contentDescription = "Speaker")
                         }
                         Spacer(Modifier.height(4.dp))
-                        Text("Speaker", style = MaterialTheme.typography.labelSmall)
+                        Text(if (call.mediaMode) "Media" else "Speaker", style = MaterialTheme.typography.labelSmall)
                     }
 
-                    if (call.bluetoothAvailable) {
+                    if (call.bluetoothAvailable && !call.mediaMode) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             val btOn = call.audioRoute == AudioRouteOption.BLUETOOTH
                             FilledTonalIconToggleButton(

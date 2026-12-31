@@ -3,6 +3,7 @@ package dev.voltewebrtc.gateway.bridge
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -237,6 +238,7 @@ class GatewayBridgeController(
 
                 // Arm g_call_forwarding_enable=true BEFORE opening WebRTC audio or answering.
                 rootAudio.setCallForwarding(true)
+                maximizeVoiceCallVolume()
 
                 startWebRtcOfferLocked(managed, wakeIfOffline = isIncoming)
             }
@@ -324,6 +326,7 @@ class GatewayBridgeController(
 
             // Verified Exynos 9611 invariant: enable g_call_forwarding_enable=true BEFORE placeCall().
             rootAudio.setCallForwarding(true)
+            maximizeVoiceCallVolume()
             pendingOutgoing = PendingOutgoing(
                 callId = callId,
                 number = number,
@@ -598,6 +601,22 @@ class GatewayBridgeController(
         _activeCall.value = null
         onActiveCallChanged?.invoke(false)
         logDiag("Call teardown complete ($reason)")
+    }
+
+    // A51 local speaker/mic are disconnected under call_forwarding_primary, so max voice volume only
+    // raises the RIL/CP voice gain feeding the bridge (default index left it at 0.625).
+    private fun maximizeVoiceCallVolume() {
+        val am = appContext.getSystemService(AudioManager::class.java) ?: return
+        runCatching {
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+            val cur = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+            if (cur < max) {
+                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, max, 0)
+                logDiag("Voice call volume $cur -> $max")
+            }
+        }.onFailure {
+            logDiag("Voice call volume change failed: ${it.javaClass.simpleName}")
+        }
     }
 
     private fun updateActiveSummary(managed: ManagedCall, telecomState: String, iceState: IceHealthState) {

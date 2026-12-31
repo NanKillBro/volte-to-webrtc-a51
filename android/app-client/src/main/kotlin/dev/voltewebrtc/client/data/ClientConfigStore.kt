@@ -23,6 +23,7 @@ data class ClientConfig(
     val e2eeKeyB64: String = "",
     val gatewayDeviceId: String = "",
     val relayOnly: Boolean = false,
+    val mediaAudioMode: Boolean = false,
     val wsBackgroundEnabled: Boolean = true,
     val fcmEnabled: Boolean = false,
     val fcmToken: String = "",
@@ -74,6 +75,7 @@ class ClientConfigStore(context: Context) {
             e2eeKeyB64 = prefs.getString(KEY_E2EE_KEY, "") ?: "",
             gatewayDeviceId = prefs.getString(KEY_GATEWAY_ID, "") ?: "",
             relayOnly = prefs.getBoolean(KEY_RELAY_ONLY, false),
+            mediaAudioMode = prefs.getBoolean(KEY_MEDIA_AUDIO, false),
             wsBackgroundEnabled = prefs.getBoolean(KEY_WS_BG, true),
             fcmEnabled = prefs.getBoolean(KEY_FCM_ENABLED, false),
             fcmToken = prefs.getString(KEY_FCM_TOKEN, "") ?: "",
@@ -92,6 +94,7 @@ class ClientConfigStore(context: Context) {
             .putString(KEY_E2EE_KEY, cfg.e2eeKeyB64.trim())
             .putString(KEY_GATEWAY_ID, cfg.gatewayDeviceId.trim())
             .putBoolean(KEY_RELAY_ONLY, cfg.relayOnly)
+            .putBoolean(KEY_MEDIA_AUDIO, cfg.mediaAudioMode)
             .putBoolean(KEY_WS_BG, cfg.wsBackgroundEnabled)
             .putBoolean(KEY_FCM_ENABLED, cfg.fcmEnabled)
             .putString(KEY_FCM_TOKEN, cfg.fcmToken.trim())
@@ -107,6 +110,7 @@ class ClientConfigStore(context: Context) {
         private const val KEY_E2EE_KEY = "e2ee_key"
         private const val KEY_GATEWAY_ID = "gateway_id"
         private const val KEY_RELAY_ONLY = "relay_only"
+        private const val KEY_MEDIA_AUDIO = "media_audio_mode"
         private const val KEY_WS_BG = "ws_bg_enabled"
         private const val KEY_FCM_ENABLED = "fcm_enabled"
         private const val KEY_FCM_TOKEN = "fcm_token"

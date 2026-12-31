@@ -18,6 +18,12 @@ enum class AudioProfile {
 
     /** Standard handset/headset voice profile for Xiaomi 14T Pro client. */
     CLIENT_STANDARD,
+
+    /**
+     * Client high-quality profile: plays via USAGE_MEDIA (full-band speaker / Bluetooth A2DP)
+     * and captures raw MIC with WebRTC software AEC/NS instead of the voice-call DSP path.
+     */
+    CLIENT_MEDIA,
 }
 
 enum class IceTransportMode {
@@ -77,6 +83,17 @@ object IceServerMapper {
                     .setAudioAttributes(attrs)
                     .setUseHardwareAcousticEchoCanceler(true)
                     .setUseHardwareNoiseSuppressor(true)
+            }
+            AudioProfile.CLIENT_MEDIA -> {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                builder
+                    .setAudioSource(MediaRecorder.AudioSource.MIC)
+                    .setAudioAttributes(attrs)
+                    .setUseHardwareAcousticEchoCanceler(false)
+                    .setUseHardwareNoiseSuppressor(false)
             }
         }
         return builder.createAudioDeviceModule()

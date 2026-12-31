@@ -84,6 +84,7 @@ data class ClientCallUiState(
     val audioRoute: AudioRouteOption = AudioRouteOption.EARPIECE,
     val bluetoothAvailable: Boolean = false,
     val relayOnly: Boolean = false,
+    val mediaMode: Boolean = false,
 )
 
 class ClientCallController(
@@ -117,6 +118,8 @@ class ClientCallController(
     private var currentCall: ManagedClientCall? = null
     private var ringtone: Ringtone? = null
     private var toneGenerator: ToneGenerator? = null
+    private var toneGeneratorStream: Int = -1
+    private val mediaFocus = MediaAudioFocus(appContext)
 
     private class ManagedClientCall(
         val callId: String,
@@ -135,6 +138,7 @@ class ClientCallController(
         var audioRoute: AudioRouteOption = AudioRouteOption.EARPIECE,
         var bluetoothAvailable: Boolean = false,
         var relayOnly: Boolean = false,
+        val mediaMode: Boolean = false,
         var ended: Boolean = false,
     )
 
@@ -232,6 +236,7 @@ class ClientCallController(
                 }
                 val callId = UUID.randomUUID().toString()
                 val displayName = contactResolver.resolveDisplayName(number)
+                val cfg = configStore.current()
                 val managed = ManagedClientCall(
                     callId = callId,
                     direction = CallDirection.OUTGOING,
@@ -239,13 +244,19 @@ class ClientCallController(
                     displayName = displayName,
                     startedAtMs = System.currentTimeMillis(),
                     phase = ClientCallPhase.DIALING,
-                    relayOnly = configStore.current().relayOnly,
+                    relayOnly = cfg.relayOnly,
+                    mediaMode = cfg.mediaAudioMode,
                 )
                 currentCall = managed
                 publishCallUi(managed)
                 onActiveCallChanged?.invoke(true)
 
-                TelecomAccountRegistrar.placeOutgoingCall(appContext, callId, number, displayName)
+                if (managed.mediaMode) {
+                    mediaFocus.acquire()
+                    logDiag("Media audio channel mode (Telecom bypassed)")
+                } else {
+                    TelecomAccountRegistrar.placeOutgoingCall(appContext, callId, number, displayName)
+                }
                 launchCallActivity(callId)
 
                 val sent = signalingClient?.sendEncrypted(
@@ -275,6 +286,9 @@ class ClientCallController(
                 publishCallUi(managed)
                 onActiveCallChanged?.invoke(true)
                 launchCallActivity(managed.callId)
+                if (managed.mediaMode) {
+                    mediaFocus.acquire()
+                }
 
                 val offerSdp = managed.pendingOfferSdp
                 if (offerSdp.isNullOrBlank()) {
@@ -340,7 +354,7 @@ class ClientCallController(
         scope.launch {
             callMutex.withLock {
                 val managed = currentCall ?: return@withLock
-                if (managed.ended) return@withLock
+                if (managed.ended || managed.mediaMode) return@withLock
                 managed.audioRoute = option
                 val conn = managed.telecomConn
                 if (conn != null) {
@@ -355,8 +369,9 @@ class ClientCallController(
 
     fun startDtmf(digit: Char) {
         scope.launch {
-            val callId = callMutex.withLock { currentCall?.takeIf { !it.ended }?.callId } ?: return@launch
-            playLocalDtmf(digit)
+            val active = callMutex.withLock { currentCall?.takeIf { !it.ended } } ?: return@launch
+            val callId = active.callId
+            playLocalDtmf(digit, active.mediaMode)
             signalingClient?.sendEncrypted(
                 event = SignalEvents.CALL_CONTROL,
                 callId = callId,
@@ -466,6 +481,7 @@ class ClientCallController(
             }
 
             val displayName = contactResolver.resolveDisplayName(offer.remoteNumber)
+            val cfg = configStore.current()
             val managed = ManagedClientCall(
                 callId = callId,
                 direction = CallDirection.INCOMING,
@@ -474,18 +490,23 @@ class ClientCallController(
                 startedAtMs = System.currentTimeMillis(),
                 phase = ClientCallPhase.RINGING,
                 pendingOfferSdp = offer.sdp,
-                relayOnly = configStore.current().relayOnly,
+                relayOnly = cfg.relayOnly,
+                mediaMode = cfg.mediaAudioMode,
             )
             currentCall = managed
             publishCallUi(managed)
 
             ClientWakeService.ensureRunningForCall(appContext)
-            val addedToTelecom = TelecomAccountRegistrar.notifyIncomingCall(
-                context = appContext,
-                callId = callId,
-                remoteNumber = offer.remoteNumber,
-                displayName = displayName,
-            )
+            val addedToTelecom = if (managed.mediaMode) {
+                false
+            } else {
+                TelecomAccountRegistrar.notifyIncomingCall(
+                    context = appContext,
+                    callId = callId,
+                    remoteNumber = offer.remoteNumber,
+                    displayName = displayName,
+                )
+            }
             // Always show CallStyle full-screen incoming notification + ring immediately if Telecom skips callback.
             if (!addedToTelecom) {
                 showIncomingNotificationAndRing(managed)
@@ -576,7 +597,7 @@ class ClientCallController(
                 config = WebRtcSessionConfig(
                     iceServers = iceServers,
                     transportMode = transportMode,
-                    audioProfile = AudioProfile.CLIENT_STANDARD,
+                    audioProfile = if (managed.mediaMode) AudioProfile.CLIENT_MEDIA else AudioProfile.CLIENT_STANDARD,
                 ),
                 scope = scope,
                 listener = object : WebRtcSessionListener {
@@ -666,6 +687,9 @@ class ClientCallController(
 
         managed.webRtc?.dispose()
         managed.webRtc = null
+        if (managed.mediaMode) {
+            mediaFocus.release()
+        }
         managed.telecomConn?.finishWithCause(
             if (notifyGateway) DisconnectCause.LOCAL else DisconnectCause.REMOTE,
         )
@@ -705,6 +729,7 @@ class ClientCallController(
             audioRoute = managed.audioRoute,
             bluetoothAvailable = managed.bluetoothAvailable,
             relayOnly = managed.relayOnly,
+            mediaMode = managed.mediaMode,
         )
     }
 
@@ -722,10 +747,14 @@ class ClientCallController(
             fullScreenIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val answerPi = PendingIntent.getService(
+        val answerPi = PendingIntent.getActivity(
             appContext,
             101,
-            Intent(appContext, ClientWakeService::class.java).setAction(ClientWakeService.ACTION_ANSWER_CALL),
+            Intent(appContext, CallActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(CallActivity.EXTRA_CALL_ID, managed.callId)
+                putExtra(CallActivity.EXTRA_AUTO_ANSWER, true)
+            },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val declinePi = PendingIntent.getService(
@@ -830,7 +859,7 @@ class ClientCallController(
         am.isSpeakerphoneOn = (option == AudioRouteOption.SPEAKER)
     }
 
-    private fun playLocalDtmf(digit: Char) {
+    private fun playLocalDtmf(digit: Char, mediaMode: Boolean) {
         val tone = when (digit) {
             '0' -> ToneGenerator.TONE_DTMF_0
             '1' -> ToneGenerator.TONE_DTMF_1
@@ -847,8 +876,11 @@ class ClientCallController(
             else -> return
         }
         runCatching {
-            if (toneGenerator == null) {
-                toneGenerator = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 70)
+            val stream = if (mediaMode) AudioManager.STREAM_MUSIC else AudioManager.STREAM_VOICE_CALL
+            if (toneGenerator == null || toneGeneratorStream != stream) {
+                toneGenerator?.release()
+                toneGenerator = ToneGenerator(stream, 70)
+                toneGeneratorStream = stream
             }
             toneGenerator?.startTone(tone, 200)
         }
