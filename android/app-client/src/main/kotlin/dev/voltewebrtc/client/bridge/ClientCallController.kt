@@ -16,6 +16,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.telecom.DisconnectCause
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import dev.voltewebrtc.client.data.CallHistoryStore
@@ -142,6 +143,7 @@ class ClientCallController(
     }
 
     fun logDiag(msg: String) {
+        Log.i(TAG, msg)
         val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         _diagnostics.value = (_diagnostics.value + "[$ts] $msg").takeLast(80)
     }
@@ -881,6 +883,7 @@ class ClientCallController(
     }
 
     companion object {
+        private const val TAG = "ClientCall"
         private const val CHANNEL_INCOMING_CALL = "volte_client_incoming_call"
         private const val CHANNEL_MISSED_CALL = "volte_client_missed_call"
         private const val NOTIF_INCOMING_CALL = 2001

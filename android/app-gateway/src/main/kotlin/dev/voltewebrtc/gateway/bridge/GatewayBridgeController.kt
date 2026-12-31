@@ -5,9 +5,12 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.telecom.Call
 import android.telecom.TelecomManager
 import android.telecom.VideoProfile
+import android.util.Log
 import androidx.core.content.ContextCompat
 import dev.voltewebrtc.core.crypto.E2eeCipher
 import dev.voltewebrtc.core.protocol.CallDirection
@@ -108,6 +111,7 @@ class GatewayBridgeController(
     )
 
     fun logDiag(msg: String) {
+        Log.i(TAG, msg)
         val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         val line = "[$ts] $msg"
         val updated = (_diagnostics.value + line).takeLast(80)
@@ -225,7 +229,7 @@ class GatewayBridgeController(
                     }
                 }
                 managed.callback = cb
-                call.registerCallback(cb)
+                call.registerCallback(cb, Handler(Looper.getMainLooper()))
 
                 updateActiveSummary(managed, stateName(state), IceHealthState.NEW)
                 onActiveCallChanged?.invoke(true)
@@ -616,5 +620,9 @@ class GatewayBridgeController(
         Call.STATE_CONNECTING -> "CONNECTING"
         Call.STATE_DISCONNECTING -> "DISCONNECTING"
         else -> "STATE_$state"
+    }
+
+    companion object {
+        private const val TAG = "GatewayBridge"
     }
 }

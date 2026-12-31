@@ -133,10 +133,18 @@ class GatewayForegroundService : Service() {
             } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             }
-            startForeground(NOTIFICATION_ID, notification, type)
+            runCatching { startForeground(NOTIFICATION_ID, notification, type) }.onFailure {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val type = if (inCall) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
-            startForeground(NOTIFICATION_ID, notification, type)
+            val type = if (inCall) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+            }
+            runCatching { startForeground(NOTIFICATION_ID, notification, type) }.onFailure {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
