@@ -1,0 +1,104 @@
+package dev.voltewebrtc.core.protocol
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+object CallDirection {
+    const val INCOMING = "incoming"
+    const val OUTGOING = "outgoing"
+}
+
+object ControlAction {
+    const val ACCEPT = "accept"
+    const val REJECT = "reject"
+    const val HANGUP = "hangup"
+    const val DTMF_START = "dtmf_start"
+    const val DTMF_STOP = "dtmf_stop"
+    const val STATE_UPDATE = "state_update"
+    const val ICE_RESTART_REQUEST = "ice_restart_request"
+}
+
+@Serializable
+data class EncryptedEnvelopeBody(
+    val v: Int = 1,
+    val callId: String,
+    val event: String,
+    val ts: Long,
+    val seq: Long = 0L,
+    val payload: CallPayload,
+)
+
+@Serializable
+sealed class CallPayload {
+    @Serializable
+    @SerialName("call_offer")
+    data class CallOffer(
+        val sdp: String,
+        val direction: String,
+        val remoteNumber: String? = null,
+        val remoteName: String? = null,
+        val simSlot: Int = 0,
+    ) : CallPayload()
+
+    @Serializable
+    @SerialName("call_answer")
+    data class CallAnswer(
+        val sdp: String,
+    ) : CallPayload()
+
+    @Serializable
+    @SerialName("ice_candidate")
+    data class IceCandidate(
+        val sdpMid: String? = null,
+        val sdpMLineIndex: Int,
+        val sdp: String,
+    ) : CallPayload()
+
+    @Serializable
+    @SerialName("dial_request")
+    data class DialRequest(
+        val number: String,
+        val simSlot: Int = 0,
+    ) : CallPayload()
+
+    @Serializable
+    @SerialName("call_control")
+    data class CallControl(
+        val action: String,
+        val state: String? = null,
+        val reason: String? = null,
+        val dtmfDigit: String? = null,
+    ) : CallPayload()
+
+    @Serializable
+    @SerialName("missed_call")
+    data class MissedCall(
+        val remoteNumber: String? = null,
+        val startedAtMs: Long,
+        val reason: String = "missed",
+    ) : CallPayload()
+
+    @Serializable
+    @SerialName("history_sync")
+    data class HistorySync(
+        val entries: List<CallHistoryEntry>,
+    ) : CallPayload()
+
+    /** Forward-compatible extension hook for future v2 features (SMS, USSD, multi-SIM). */
+    @Serializable
+    @SerialName("extension")
+    data class Extension(
+        val kind: String,
+        val dataJson: String,
+    ) : CallPayload()
+}
+
+@Serializable
+data class CallHistoryEntry(
+    val callId: String,
+    val direction: String,
+    val remoteNumber: String? = null,
+    val startedAtMs: Long,
+    val durationMs: Long = 0L,
+    val outcome: String,
+)

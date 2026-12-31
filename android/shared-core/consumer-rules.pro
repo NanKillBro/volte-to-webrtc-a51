@@ -1,0 +1,2 @@
+-keep class dev.voltewebrtc.core.protocol.** { *; }
+-keep class org.webrtc.** { *; }
