@@ -30,10 +30,16 @@ object SignalEvents {
     const val CALL_MISSED = "call.missed"
     const val HISTORY_SYNC = "history.sync"
 
+    const val SMS_RECEIVED = "sms.received"
+    const val SMS_SEND_REQUEST = "sms.send_request"
+    const val SMS_SEND_RESULT = "sms.send_result"
+
     // Events allowed to arrive with older timestamps when drained from VPS OfflineQueue.
     val OFFLINE_REPLAYABLE_EVENTS: Set<String> = setOf(
         CALL_MISSED,
         HISTORY_SYNC,
+        SMS_RECEIVED,
+        SMS_SEND_RESULT,
     )
 }
 

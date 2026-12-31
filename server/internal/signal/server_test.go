@@ -20,6 +20,7 @@ const testAdminSecret = "test-admin-secret-at-least-32-chars-long"
 
 type mockWakeCall struct {
 	deviceID string
+	wakeType string
 	callID   string
 }
 
@@ -43,7 +44,11 @@ func (m *mockWaker) CanWake(deviceID string) bool {
 }
 
 func (m *mockWaker) WakeCall(_ context.Context, deviceID, callID string) error {
-	ev := mockWakeCall{deviceID: deviceID, callID: callID}
+	return m.WakeEvent(context.Background(), deviceID, "incoming_call", callID)
+}
+
+func (m *mockWaker) WakeEvent(_ context.Context, deviceID, wakeType, eventID string) error {
+	ev := mockWakeCall{deviceID: deviceID, wakeType: wakeType, callID: eventID}
 	m.mu.Lock()
 	m.calls = append(m.calls, ev)
 	m.mu.Unlock()
@@ -409,4 +414,53 @@ func TestOfflineMissedCallQueueAndAck(t *testing.T) {
 			break
 		}
 	}
+}
+
+func TestSmsWakeHalfOpenFallbackAndQueuePersistence(t *testing.T) {
+	_, ts, waker := newTestServer(t, 120*time.Millisecond)
+	client := ts.Client()
+
+	_, gwResp := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/admin/devices", testAdminSecret, map[string]any{
+		"deviceId": "a51-gw", "role": "gateway",
+	})
+	_, clResp := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/admin/devices", testAdminSecret, map[string]any{
+		"deviceId": "xiaomi-14t", "role": "client",
+	})
+	gwTok := gwResp["token"].(string)
+	clTok := clResp["token"].(string)
+
+	resp, _ := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/fcm/register", clTok, map[string]any{
+		"fcmToken": "valid-fcm-token-xiaomi-14t-pro",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("fcm register failed: %d", resp.StatusCode)
+	}
+
+	gwWS := dialWS(t, ts.URL, gwTok)
+	// Simulate half-open client socket that never sends ACK.
+	zombieWS := dialWS(t, ts.URL, clTok)
+	readUntil(t, zombieWS, 2*time.Second, func(m SignalMessage) bool { return m.Type == "presence" })
+
+	_ = gwWS.WriteJSON(SignalMessage{
+		V: 1, Type: "envelope", ID: "sms-wire-1", CallID: "sms-1",
+		Event: "sms.received", QueueIfOffline: true, WakeIfOffline: true,
+		Ciphertext: "ZW5jcnlwdGVkLXNtcw==", Nonce: "bm9uY2Utc21z",
+	})
+
+	select {
+	case ev := <-waker.notifyCh:
+		if ev.deviceID != "xiaomi-14t" || ev.wakeType != "incoming_sms" || ev.callID != "sms-1" {
+			t.Fatalf("unexpected sms wake event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for incoming_sms FCM fallback")
+	}
+
+	// Reconnected client must still receive sms-wire-1 from OfflineQueue because zombie socket never ACKed.
+	freshWS := dialWS(t, ts.URL, clTok)
+	sms := readUntil(t, freshWS, 2*time.Second, func(m SignalMessage) bool { return m.ID == "sms-wire-1" })
+	if sms.Event != "sms.received" || sms.Ciphertext != "ZW5jcnlwdGVkLXNtcw==" {
+		t.Fatalf("unexpected queued sms envelope: %+v", sms)
+	}
+	_ = freshWS.WriteJSON(SignalMessage{V: 1, Type: "ack", ID: "sms-wire-1", CallID: "sms-1"})
 }

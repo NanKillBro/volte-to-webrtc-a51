@@ -19,10 +19,13 @@ import android.telecom.DisconnectCause
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
+import dev.voltewebrtc.client.audio.CallRecordingManager
 import dev.voltewebrtc.client.data.CallHistoryStore
 import dev.voltewebrtc.client.data.ClientConfigStore
 import dev.voltewebrtc.client.data.LocalContactResolver
+import dev.voltewebrtc.client.data.SmsStore
 import dev.voltewebrtc.client.service.ClientWakeService
+import dev.voltewebrtc.client.sms.SmsNotificationHelper
 import dev.voltewebrtc.client.telecom.AudioRouteOption
 import dev.voltewebrtc.client.telecom.BridgeCallConnection
 import dev.voltewebrtc.client.telecom.TelecomAccountRegistrar
@@ -37,15 +40,18 @@ import dev.voltewebrtc.core.protocol.ControlAction
 import dev.voltewebrtc.core.protocol.DeviceRole
 import dev.voltewebrtc.core.protocol.PresencePayload
 import dev.voltewebrtc.core.protocol.SignalEvents
+import dev.voltewebrtc.core.protocol.SmsDeliveryStatus
 import dev.voltewebrtc.core.signaling.ApiClient
 import dev.voltewebrtc.core.signaling.ConnectionState
 import dev.voltewebrtc.core.signaling.DecryptedSignalEvent
 import dev.voltewebrtc.core.signaling.SignalingClient
 import dev.voltewebrtc.core.signaling.SignalingConfig
 import dev.voltewebrtc.core.webrtc.AudioProfile
+import dev.voltewebrtc.core.webrtc.DualChannelWavRecorder
 import dev.voltewebrtc.core.webrtc.IceHealthState
 import dev.voltewebrtc.core.webrtc.IceServerMapper
 import dev.voltewebrtc.core.webrtc.IceTransportMode
+import dev.voltewebrtc.core.webrtc.PcmAudioTap
 import dev.voltewebrtc.core.webrtc.WebRtcPeerSession
 import dev.voltewebrtc.core.webrtc.WebRtcSessionConfig
 import dev.voltewebrtc.core.webrtc.WebRtcSessionListener
@@ -85,13 +91,18 @@ data class ClientCallUiState(
     val bluetoothAvailable: Boolean = false,
     val relayOnly: Boolean = false,
     val mediaMode: Boolean = false,
+    val isRecording: Boolean = false,
+    val recordingStartedAtMs: Long? = null,
 )
 
 class ClientCallController(
     private val appContext: Context,
     private val configStore: ClientConfigStore,
     val historyStore: CallHistoryStore,
+    val smsStore: SmsStore,
     val contactResolver: LocalContactResolver,
+    val smsNotifications: SmsNotificationHelper,
+    val recordingManager: CallRecordingManager,
     private val apiClient: ApiClient = ApiClient(),
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -111,6 +122,9 @@ class ClientCallController(
 
     @Volatile
     var onActiveCallChanged: ((Boolean) -> Unit)? = null
+
+    @Volatile
+    var activeSmsThreadKey: String? = null
 
     private var signalingClient: SignalingClient? = null
     private val collectorJobs = mutableListOf<Job>()
@@ -140,7 +154,20 @@ class ClientCallController(
         var relayOnly: Boolean = false,
         val mediaMode: Boolean = false,
         var ended: Boolean = false,
-    )
+        @Volatile var recorder: DualChannelWavRecorder? = null,
+        var recordingStartedAtMs: Long? = null,
+        var savedRecordingPath: String? = null,
+    ) {
+        val audioTapProxy: PcmAudioTap = object : PcmAudioTap {
+            override fun onLocalPcm(pcm16Le: ByteArray, sampleRate: Int, channels: Int) {
+                recorder?.onLocalPcm(pcm16Le, sampleRate, channels)
+            }
+
+            override fun onRemotePcm(pcm16Le: ByteArray, sampleRate: Int, channels: Int) {
+                recorder?.onRemotePcm(pcm16Le, sampleRate, channels)
+            }
+        }
+    }
 
     init {
         ensureNotificationChannels()
@@ -308,6 +335,9 @@ class ClientCallController(
                     if (managed.connectedAtMs == null) {
                         managed.connectedAtMs = System.currentTimeMillis()
                     }
+                    if (configStore.current().autoRecordCalls) {
+                        startRecordingLocked(managed)
+                    }
                     publishCallUi(managed)
                     logDiag("Accepted incoming call and sent WebRTC answer")
                 } else {
@@ -348,6 +378,70 @@ class ClientCallController(
                 publishCallUi(managed)
             }
         }
+    }
+
+    fun toggleRecording() {
+        scope.launch {
+            callMutex.withLock {
+                val managed = currentCall ?: return@withLock
+                if (managed.ended) return@withLock
+                if (managed.recorder?.isRecording == true) {
+                    stopRecordingLocked(managed)
+                } else {
+                    startRecordingLocked(managed)
+                }
+                publishCallUi(managed)
+            }
+        }
+    }
+
+    fun sendSms(
+        recipient: String,
+        body: String,
+        subId: Int = -1,
+        retrySmsId: String? = null,
+    ) {
+        val cleanRecipient = recipient.trim()
+        val cleanBody = body.trim()
+        if (cleanRecipient.isEmpty() || cleanBody.isEmpty()) return
+
+        val smsId = retrySmsId ?: UUID.randomUUID().toString()
+        smsStore.recordOutgoingPending(
+            smsId = smsId,
+            recipient = cleanRecipient,
+            body = cleanBody,
+            subId = subId,
+        )
+
+        ensureSignalingStarted()
+        scope.launch {
+            val sent = signalingClient?.sendEncrypted(
+                event = SignalEvents.SMS_SEND_REQUEST,
+                callId = smsId,
+                payload = CallPayload.SmsSendRequest(
+                    smsId = smsId,
+                    recipient = cleanRecipient,
+                    body = cleanBody,
+                    subId = subId,
+                ),
+            ) ?: false
+            if (!sent) {
+                smsStore.updateStatus(smsId, SmsDeliveryStatus.FAILED, "Not connected to VPS")
+                logDiag("Failed sending E2EE SMS request (WS disconnected)")
+            } else {
+                logDiag("Sent E2EE SMS request to Galaxy A51")
+            }
+        }
+    }
+
+    fun deleteRecordingForCall(callId: String, path: String?) {
+        recordingManager.deleteFile(path)
+        historyStore.clearRecordingPath(callId)
+    }
+
+    fun deleteAllRecordings() {
+        recordingManager.deleteAll()
+        historyStore.clearAllRecordingPaths()
     }
 
     fun setAudioRoute(option: AudioRouteOption) {
@@ -446,8 +540,36 @@ class ClientCallController(
             is CallPayload.HistorySync -> {
                 payload.entries.forEach { historyStore.record(it) }
             }
+            is CallPayload.SmsReceived -> handleIncomingSms(payload)
+            is CallPayload.SmsSendResult -> handleSmsSendResult(payload)
             else -> Unit
         }
+    }
+
+    private fun handleIncomingSms(sms: CallPayload.SmsReceived) {
+        val threadKey = SmsStore.normalizeThreadKey(sms.sender)
+        val viewingThread = activeSmsThreadKey == threadKey
+        val rec = smsStore.recordIncoming(
+            smsId = sms.smsId,
+            sender = sms.sender,
+            body = sms.body,
+            receivedAtMs = sms.receivedAtMs,
+            subId = sms.subId,
+            markAsRead = viewingThread,
+        )
+        if (!viewingThread) {
+            smsNotifications.showIncomingSmsNotification(rec)
+        }
+        logDiag("Received E2EE SMS from gateway")
+    }
+
+    private fun handleSmsSendResult(res: CallPayload.SmsSendResult) {
+        smsStore.updateStatus(
+            smsId = res.smsId,
+            status = res.status,
+            errorMessage = res.errorMessage,
+        )
+        logDiag("SMS status -> ${res.status}")
     }
 
     private suspend fun handleIncomingOffer(callId: String, offer: CallPayload.CallOffer) {
@@ -541,6 +663,9 @@ class ClientCallController(
                             if (managed.connectedAtMs == null) {
                                 managed.connectedAtMs = System.currentTimeMillis()
                             }
+                            if (configStore.current().autoRecordCalls) {
+                                startRecordingLocked(managed)
+                            }
                             managed.telecomConn?.markActive()
                             publishCallUi(managed)
                         }
@@ -598,6 +723,7 @@ class ClientCallController(
                     iceServers = iceServers,
                     transportMode = transportMode,
                     audioProfile = if (managed.mediaMode) AudioProfile.CLIENT_MEDIA else AudioProfile.CLIENT_STANDARD,
+                    audioTap = managed.audioTapProxy,
                 ),
                 scope = scope,
                 listener = object : WebRtcSessionListener {
@@ -687,6 +813,7 @@ class ClientCallController(
 
         managed.webRtc?.dispose()
         managed.webRtc = null
+        stopRecordingLocked(managed)
         if (managed.mediaMode) {
             mediaFocus.release()
         }
@@ -704,6 +831,7 @@ class ClientCallController(
                 startedAtMs = managed.startedAtMs,
                 durationMs = durationMs,
                 outcome = outcome,
+                recordingPath = managed.savedRecordingPath,
             ),
         )
 
@@ -713,6 +841,33 @@ class ClientCallController(
         _activeCall.value = null
         onActiveCallChanged?.invoke(false)
         logDiag("Call ended ($outcome, ${durationMs / 1000}s)")
+    }
+
+    private fun startRecordingLocked(managed: ManagedClientCall) {
+        if (managed.recorder?.isRecording == true) return
+        runCatching {
+            val outFile = recordingManager.createOutputFile(managed.remoteNumber, System.currentTimeMillis())
+            val rec = DualChannelWavRecorder()
+            rec.start(outFile)
+            managed.recorder = rec
+            managed.recordingStartedAtMs = System.currentTimeMillis()
+            logDiag("Call recording started")
+        }.onFailure { err ->
+            managed.recorder = null
+            managed.recordingStartedAtMs = null
+            logDiag("Call recording failed to start: ${err.message}")
+        }
+    }
+
+    private fun stopRecordingLocked(managed: ManagedClientCall) {
+        val rec = managed.recorder ?: return
+        managed.recorder = null
+        managed.recordingStartedAtMs = null
+        val result = runCatching { rec.stop() }.getOrNull()
+        if (result != null && result.file.isFile && result.dataBytes > 0L) {
+            managed.savedRecordingPath = result.file.absolutePath
+            logDiag("Call recording saved (${result.durationMs / 1000}s)")
+        }
     }
 
     private fun publishCallUi(managed: ManagedClientCall) {
@@ -730,6 +885,8 @@ class ClientCallController(
             bluetoothAvailable = managed.bluetoothAvailable,
             relayOnly = managed.relayOnly,
             mediaMode = managed.mediaMode,
+            isRecording = managed.recorder?.isRecording == true,
+            recordingStartedAtMs = managed.recordingStartedAtMs,
         )
     }
 

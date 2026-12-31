@@ -133,3 +133,38 @@ func TestWakeCallPrunesUnregisteredToken(t *testing.T) {
 		t.Fatal("expected UNREGISTERED token to be pruned from store")
 	}
 }
+
+func TestWakeEventIncomingSmsZeroPII(t *testing.T) {
+	var receivedBody map[string]any
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok", "expires_in": 3600})
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&receivedBody)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"name":"projects/volte-test-proj/messages/2"}`))
+	}))
+	defer mockServer.Close()
+
+	fcmStore, _ := store.NewFCMStore("")
+	_ = fcmStore.Register("client-14t", "fcm-reg-token-1234567890")
+	saJSON := makeTestServiceAccountJSON(t, mockServer.URL+"/oauth/token")
+	dispatcher, err := NewDispatcherFromJSON(saJSON, fcmStore, mockServer.URL, mockServer.Client())
+	if err != nil {
+		t.Fatalf("NewDispatcherFromJSON: %v", err)
+	}
+
+	if err := dispatcher.WakeEvent(context.Background(), "client-14t", "incoming_sms", "sms-evt-1"); err != nil {
+		t.Fatalf("WakeEvent: %v", err)
+	}
+	msg := receivedBody["message"].(map[string]any)
+	data := msg["data"].(map[string]any)
+	if len(data) != 3 || data["type"] != "incoming_sms" || data["eventId"] != "sms-evt-1" || data["ts"] == "" {
+		t.Fatalf("unexpected zero-PII SMS wake data: %+v", data)
+	}
+	androidCfg := msg["android"].(map[string]any)
+	if androidCfg["ttl"] != "3600s" || androidCfg["priority"] != "HIGH" {
+		t.Fatalf("unexpected android config for sms wake: %+v", androidCfg)
+	}
+}

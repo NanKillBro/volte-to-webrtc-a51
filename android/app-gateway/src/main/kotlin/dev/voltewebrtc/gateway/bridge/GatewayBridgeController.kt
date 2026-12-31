@@ -20,6 +20,7 @@ import dev.voltewebrtc.core.protocol.ControlAction
 import dev.voltewebrtc.core.protocol.DeviceRole
 import dev.voltewebrtc.core.protocol.PresencePayload
 import dev.voltewebrtc.core.protocol.SignalEvents
+import dev.voltewebrtc.core.protocol.SmsDeliveryStatus
 import dev.voltewebrtc.core.signaling.ApiClient
 import dev.voltewebrtc.core.signaling.ConnectionState
 import dev.voltewebrtc.core.signaling.DecryptedSignalEvent
@@ -34,6 +35,7 @@ import dev.voltewebrtc.core.webrtc.WebRtcSessionConfig
 import dev.voltewebrtc.core.webrtc.WebRtcSessionListener
 import dev.voltewebrtc.gateway.config.GatewayConfigStore
 import dev.voltewebrtc.gateway.root.RootAudioForwarder
+import dev.voltewebrtc.gateway.sms.GatewaySmsSender
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -90,6 +92,16 @@ class GatewayBridgeController(
 
     private var currentCall: ManagedCall? = null
     private var pendingOutgoing: PendingOutgoing? = null
+    private val smsQueueLock = Any()
+    private val pendingIncomingSms = mutableListOf<CallPayload.SmsReceived>()
+
+    private val smsSender = GatewaySmsSender(
+        appContext = appContext,
+        onStatusUpdate = { smsId, status, errorCode, errorMessage ->
+            sendSmsResult(smsId, status, errorCode, errorMessage)
+        },
+        onDiag = { logDiag(it) },
+    )
 
     private data class PendingOutgoing(
         val callId: String,
@@ -153,6 +165,9 @@ class GatewayBridgeController(
             client.connectionState.collect { st ->
                 _connectionState.value = st
                 logDiag("Signaling state -> $st")
+                if (st == ConnectionState.CONNECTED) {
+                    flushPendingIncomingSms()
+                }
             }
         }
         collectorJobs += scope.launch {
@@ -295,7 +310,102 @@ class GatewayBridgeController(
             is CallPayload.CallAnswer -> handleRemoteAnswer(ev.callId, payload)
             is CallPayload.IceCandidate -> handleRemoteIce(ev.callId, payload)
             is CallPayload.CallControl -> handleRemoteControl(ev.callId, payload)
+            is CallPayload.SmsSendRequest -> handleSmsSendRequest(payload)
             else -> Unit
+        }
+    }
+
+    fun onIncomingSms(sender: String, body: String, receivedAtMs: Long, subId: Int) {
+        val smsId = UUID.randomUUID().toString()
+        val payload = CallPayload.SmsReceived(
+            smsId = smsId,
+            sender = sender,
+            body = body,
+            receivedAtMs = receivedAtMs,
+            subId = subId,
+        )
+        scope.launch {
+            val sent = signalingClient?.sendEncrypted(
+                event = SignalEvents.SMS_RECEIVED,
+                callId = smsId,
+                payload = payload,
+                queueIfOffline = true,
+                wakeIfOffline = true,
+            ) ?: false
+            if (sent) {
+                logDiag("Relayed E2EE incoming SMS (subId=$subId)")
+            } else {
+                synchronized(smsQueueLock) {
+                    pendingIncomingSms.add(payload)
+                    if (pendingIncomingSms.size > 100) {
+                        pendingIncomingSms.removeAt(0)
+                    }
+                }
+                logDiag("Buffered incoming SMS until VPS WS reconnects")
+            }
+        }
+    }
+
+    private fun flushPendingIncomingSms() {
+        val batch = synchronized(smsQueueLock) {
+            if (pendingIncomingSms.isEmpty()) return
+            pendingIncomingSms.toList().also { pendingIncomingSms.clear() }
+        }
+        val unsent = mutableListOf<CallPayload.SmsReceived>()
+        for (item in batch) {
+            val ok = signalingClient?.sendEncrypted(
+                event = SignalEvents.SMS_RECEIVED,
+                callId = item.smsId,
+                payload = item,
+                queueIfOffline = true,
+                wakeIfOffline = true,
+            ) ?: false
+            if (!ok) {
+                unsent.add(item)
+            }
+        }
+        if (unsent.isNotEmpty()) {
+            synchronized(smsQueueLock) {
+                pendingIncomingSms.addAll(0, unsent)
+            }
+        } else {
+            logDiag("Flushed ${batch.size} buffered incoming SMS message(s)")
+        }
+    }
+
+    private fun handleSmsSendRequest(req: CallPayload.SmsSendRequest) {
+        if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+            logDiag("SEND_SMS permission missing on A51")
+            sendSmsResult(req.smsId, SmsDeliveryStatus.FAILED, -1, "SEND_SMS permission missing on A51")
+            return
+        }
+        smsSender.sendSms(
+            smsId = req.smsId,
+            recipient = req.recipient,
+            body = req.body,
+            subId = req.subId,
+        )
+    }
+
+    private fun sendSmsResult(
+        smsId: String,
+        status: String,
+        errorCode: Int?,
+        errorMessage: String?,
+    ) {
+        scope.launch {
+            signalingClient?.sendEncrypted(
+                event = SignalEvents.SMS_SEND_RESULT,
+                callId = smsId,
+                payload = CallPayload.SmsSendResult(
+                    smsId = smsId,
+                    status = status,
+                    errorCode = errorCode,
+                    errorMessage = errorMessage,
+                    updatedAtMs = System.currentTimeMillis(),
+                ),
+                queueIfOffline = true,
+            )
         }
     }
 

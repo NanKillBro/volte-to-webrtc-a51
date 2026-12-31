@@ -31,12 +31,18 @@ enum class IceTransportMode {
     RELAY_ONLY,
 }
 
+interface PcmAudioTap {
+    fun onLocalPcm(pcm16Le: ByteArray, sampleRate: Int, channels: Int)
+    fun onRemotePcm(pcm16Le: ByteArray, sampleRate: Int, channels: Int)
+}
+
 data class WebRtcSessionConfig(
     val iceServers: List<PeerConnection.IceServer>,
     val transportMode: IceTransportMode = IceTransportMode.ALL,
     val audioProfile: AudioProfile = AudioProfile.CLIENT_STANDARD,
     val disconnectTimeoutMs: Long = WebRtcWatchdog.DEFAULT_DISCONNECT_TIMEOUT_MS,
     val iceRestartDelayMs: Long = WebRtcWatchdog.DEFAULT_ICE_RESTART_DELAY_MS,
+    val audioTap: PcmAudioTap? = null,
     val customAudioDeviceModuleFactory: ((Context) -> AudioDeviceModule)? = null,
 )
 
@@ -59,8 +65,20 @@ object IceServerMapper {
         return servers
     }
 
-    fun buildAudioDeviceModule(context: Context, profile: AudioProfile): AudioDeviceModule {
+    fun buildAudioDeviceModule(
+        context: Context,
+        profile: AudioProfile,
+        audioTap: PcmAudioTap? = null,
+    ): AudioDeviceModule {
         val builder = JavaAudioDeviceModule.builder(context)
+        if (audioTap != null) {
+            builder.setSamplesReadyCallback { samples ->
+                val data = samples.data
+                if (data.isNotEmpty()) {
+                    audioTap.onLocalPcm(data, samples.sampleRate, samples.channelCount)
+                }
+            }
+        }
         when (profile) {
             AudioProfile.GATEWAY_A51_RAW -> {
                 @Suppress("DEPRECATION")

@@ -16,10 +16,36 @@ class CallHistoryStore(context: Context) {
 
     fun record(entry: CallHistoryEntry) {
         synchronized(lock) {
+            val existing = _entries.value.firstOrNull { it.callId == entry.callId }
+            val merged = if (entry.recordingPath == null && existing?.recordingPath != null) {
+                entry.copy(recordingPath = existing.recordingPath)
+            } else {
+                entry
+            }
             val filtered = _entries.value.filterNot { it.callId == entry.callId }
-            val updated = (listOf(entry) + filtered)
+            val updated = (listOf(merged) + filtered)
                 .sortedByDescending { it.startedAtMs }
                 .take(MAX_ENTRIES)
+            saveLocked(updated)
+            _entries.value = updated
+        }
+    }
+
+    fun clearRecordingPath(callId: String) {
+        synchronized(lock) {
+            val updated = _entries.value.map {
+                if (it.callId == callId) it.copy(recordingPath = null) else it
+            }
+            saveLocked(updated)
+            _entries.value = updated
+        }
+    }
+
+    fun clearAllRecordingPaths() {
+        synchronized(lock) {
+            val updated = _entries.value.map {
+                if (it.recordingPath != null) it.copy(recordingPath = null) else it
+            }
             saveLocked(updated)
             _entries.value = updated
         }

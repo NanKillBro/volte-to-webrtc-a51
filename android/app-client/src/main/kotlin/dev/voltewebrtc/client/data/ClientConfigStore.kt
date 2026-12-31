@@ -24,6 +24,7 @@ data class ClientConfig(
     val gatewayDeviceId: String = "",
     val relayOnly: Boolean = false,
     val mediaAudioMode: Boolean = false,
+    val autoRecordCalls: Boolean = false,
     val wsBackgroundEnabled: Boolean = true,
     val fcmEnabled: Boolean = false,
     val fcmToken: String = "",
@@ -76,6 +77,7 @@ class ClientConfigStore(context: Context) {
             gatewayDeviceId = prefs.getString(KEY_GATEWAY_ID, "") ?: "",
             relayOnly = prefs.getBoolean(KEY_RELAY_ONLY, false),
             mediaAudioMode = prefs.getBoolean(KEY_MEDIA_AUDIO, false),
+            autoRecordCalls = prefs.getBoolean(KEY_AUTO_RECORD_CALLS, false),
             wsBackgroundEnabled = prefs.getBoolean(KEY_WS_BG, true),
             fcmEnabled = prefs.getBoolean(KEY_FCM_ENABLED, false),
             fcmToken = prefs.getString(KEY_FCM_TOKEN, "") ?: "",
@@ -95,6 +97,7 @@ class ClientConfigStore(context: Context) {
             .putString(KEY_GATEWAY_ID, cfg.gatewayDeviceId.trim())
             .putBoolean(KEY_RELAY_ONLY, cfg.relayOnly)
             .putBoolean(KEY_MEDIA_AUDIO, cfg.mediaAudioMode)
+            .putBoolean(KEY_AUTO_RECORD_CALLS, cfg.autoRecordCalls)
             .putBoolean(KEY_WS_BG, cfg.wsBackgroundEnabled)
             .putBoolean(KEY_FCM_ENABLED, cfg.fcmEnabled)
             .putString(KEY_FCM_TOKEN, cfg.fcmToken.trim())
@@ -111,6 +114,7 @@ class ClientConfigStore(context: Context) {
         private const val KEY_GATEWAY_ID = "gateway_id"
         private const val KEY_RELAY_ONLY = "relay_only"
         private const val KEY_MEDIA_AUDIO = "media_audio_mode"
+        private const val KEY_AUTO_RECORD_CALLS = "auto_record_calls"
         private const val KEY_WS_BG = "ws_bg_enabled"
         private const val KEY_FCM_ENABLED = "fcm_enabled"
         private const val KEY_FCM_TOKEN = "fcm_token"

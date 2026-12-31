@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
+import org.webrtc.AudioTrackSink
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
@@ -39,6 +40,10 @@ class WebRtcPeerSession(
     private val iceLock = Any()
     private val pendingRemoteIce = mutableListOf<IceCandidate>()
     private var remoteDescriptionSet = false
+
+    private val remoteSinkLock = Any()
+    private var attachedRemoteAudioTrack: AudioTrack? = null
+    private var attachedRemoteAudioSink: AudioTrackSink? = null
 
     private val audioDeviceModule: AudioDeviceModule
     private val factory: PeerConnectionFactory
@@ -81,14 +86,19 @@ class WebRtcPeerSession(
         override fun onRemoveStream(stream: MediaStream) = Unit
         override fun onDataChannel(dataChannel: DataChannel) = Unit
         override fun onRenegotiationNeeded() = Unit
-        override fun onAddTrack(receiver: RtpReceiver, mediaStreams: Array<out MediaStream>) = Unit
-        override fun onTrack(transceiver: RtpTransceiver) = Unit
+        override fun onAddTrack(receiver: RtpReceiver, mediaStreams: Array<out MediaStream>) {
+            attachRemoteAudioTapIfNeeded(receiver.track())
+        }
+
+        override fun onTrack(transceiver: RtpTransceiver) {
+            attachRemoteAudioTapIfNeeded(transceiver.receiver.track())
+        }
     }
 
     init {
         ensureWebRtcInitialized(appContext)
         audioDeviceModule = config.customAudioDeviceModuleFactory?.invoke(appContext)
-            ?: IceServerMapper.buildAudioDeviceModule(appContext, config.audioProfile)
+            ?: IceServerMapper.buildAudioDeviceModule(appContext, config.audioProfile, config.audioTap)
 
         factory = PeerConnectionFactory.builder()
             .setAudioDeviceModule(audioDeviceModule)
@@ -177,6 +187,7 @@ class WebRtcPeerSession(
     fun dispose() {
         if (!disposed.compareAndSet(false, true)) return
         watchdog.stop()
+        detachRemoteAudioTap()
         synchronized(iceLock) {
             pendingRemoteIce.clear()
         }
@@ -187,6 +198,46 @@ class WebRtcPeerSession(
         runCatching { audioSource.dispose() }
         runCatching { factory.dispose() }
         runCatching { audioDeviceModule.release() }
+    }
+
+    private fun attachRemoteAudioTapIfNeeded(track: org.webrtc.MediaStreamTrack?) {
+        val tap = config.audioTap ?: return
+        val audioTrack = track as? AudioTrack ?: return
+        if (disposed.get()) return
+        synchronized(remoteSinkLock) {
+            if (attachedRemoteAudioTrack?.id() == audioTrack.id()) return
+            attachedRemoteAudioTrack?.let { prev ->
+                attachedRemoteAudioSink?.let { prevSink ->
+                    runCatching { prev.removeSink(prevSink) }
+                }
+            }
+            val sink = AudioTrackSink { audioData, bitsPerSample, sampleRate, numberOfChannels, numberOfFrames, _ ->
+                if (disposed.get() || bitsPerSample != 16 || sampleRate <= 0 || numberOfChannels <= 0 || numberOfFrames <= 0) {
+                    return@AudioTrackSink
+                }
+                val dup = audioData.duplicate()
+                val byteCount = minOf(dup.remaining(), numberOfFrames * numberOfChannels * 2)
+                if (byteCount <= 0) return@AudioTrackSink
+                val copy = ByteArray(byteCount)
+                dup.get(copy)
+                tap.onRemotePcm(copy, sampleRate, numberOfChannels)
+            }
+            audioTrack.addSink(sink)
+            attachedRemoteAudioTrack = audioTrack
+            attachedRemoteAudioSink = sink
+        }
+    }
+
+    private fun detachRemoteAudioTap() {
+        synchronized(remoteSinkLock) {
+            val track = attachedRemoteAudioTrack
+            val sink = attachedRemoteAudioSink
+            attachedRemoteAudioTrack = null
+            attachedRemoteAudioSink = null
+            if (track != null && sink != null) {
+                runCatching { track.removeSink(sink) }
+            }
+        }
     }
 
     private suspend fun setRemoteDescription(desc: SessionDescription) {

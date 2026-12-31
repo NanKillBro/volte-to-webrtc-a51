@@ -116,10 +116,16 @@ private fun GatewayScreen(app: GatewayApp) {
             add(Manifest.permission.CALL_PHONE)
             add(Manifest.permission.ANSWER_PHONE_CALLS)
             add(Manifest.permission.READ_PHONE_STATE)
+            add(Manifest.permission.RECEIVE_SMS)
+            add(Manifest.permission.SEND_SMS)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
+    }
+    val smsReady = remember(refreshTick) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
     }
     val allPermsGranted = remember(refreshTick) {
         requiredPerms.all {
@@ -172,6 +178,7 @@ private fun GatewayScreen(app: GatewayApp) {
                     Text("VPS Signaling: $wsState")
                     Text("Connected Clients: ${presence?.clientsOnline ?: 0}")
                     Text("Root HAL Daemon: $rootState (forwarding=$forwardingActive)")
+                    Text("SMS Relay: ${if (smsReady) "Ready (Receive + Send)" else "Grant RECEIVE_SMS / SEND_SMS"}")
                     Text(
                         text = activeCall?.let {
                             "Active Call: ${it.direction} / ${it.telecomState} / ICE=${it.iceState}"

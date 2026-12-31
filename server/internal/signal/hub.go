@@ -54,6 +54,7 @@ type PresencePayload struct {
 
 type CallWaker interface {
 	WakeCall(ctx context.Context, deviceID, callID string) error
+	WakeEvent(ctx context.Context, deviceID, wakeType, eventID string) error
 	CanWake(deviceID string) bool
 }
 
@@ -302,8 +303,11 @@ func (h *Hub) handleInbound(sender *deviceConn, msg SignalMessage) {
 		if msg.CallID != "" {
 			h.resolveWakeAck(sender.deviceID, msg.CallID)
 		}
-		if msg.ID != "" && h.queue != nil {
-			h.queue.Ack(msg.ID, sender.deviceID, sender.role)
+		if msg.ID != "" {
+			h.resolveWakeAck(sender.deviceID, msg.ID)
+			if h.queue != nil {
+				h.queue.Ack(msg.ID, sender.deviceID, sender.role)
+			}
 		}
 	case "envelope":
 		h.handleEnvelope(sender, msg)
@@ -356,21 +360,17 @@ func (h *Hub) handleEnvelope(sender *deviceConn, msg SignalMessage) {
 		case "call.offer", "call.ice":
 			h.bufferCallMessage(msg, targetRole)
 		default:
-			if msg.WakeIfOffline {
+			// Persistent offline-queued events (e.g. sms.received) are stored in OfflineQueue
+			// rather than the 60s in-memory call buffer to avoid duplicate delivery on reconnect.
+			if msg.WakeIfOffline && !msg.QueueIfOffline {
 				h.bufferCallMessage(msg, targetRole)
 			}
 		}
 	}
 
-	targets := h.findTargets(msg.To, targetRole, sender.deviceID)
-	deliveredIDs := make(map[string]*deviceConn, len(targets))
-	for _, target := range targets {
-		if err := target.sendJSON(msg); err == nil {
-			deliveredIDs[target.deviceID] = target
-		}
-	}
-
-	if len(deliveredIDs) == 0 && msg.QueueIfOffline && h.queue != nil {
+	// Always enqueue QueueIfOffline records before live delivery so half-open/Doze sockets
+	// cannot lose SMS or missed-call envelopes; the client's immediate ACK removes the record.
+	if msg.QueueIfOffline && h.queue != nil {
 		if err := h.queue.Enqueue(store.QueuedEnvelope{
 			ID:         msg.ID,
 			CallID:     msg.CallID,
@@ -387,14 +387,30 @@ func (h *Hub) handleEnvelope(sender *deviceConn, msg SignalMessage) {
 		}
 	}
 
-	shouldWake := sender.role == store.RoleGateway && msg.CallID != "" &&
+	targets := h.findTargets(msg.To, targetRole, sender.deviceID)
+	deliveredIDs := make(map[string]*deviceConn, len(targets))
+	for _, target := range targets {
+		if err := target.sendJSON(msg); err == nil {
+			deliveredIDs[target.deviceID] = target
+		}
+	}
+
+	wakeID := msg.CallID
+	if wakeID == "" {
+		wakeID = msg.ID
+	}
+	shouldWake := sender.role == store.RoleGateway && wakeID != "" &&
 		(msg.WakeIfOffline || msg.Event == "call.offer")
 	if shouldWake {
-		h.triggerClientWakes(msg.To, msg.CallID, deliveredIDs)
+		wakeType := "incoming_call"
+		if msg.Event == "sms.received" {
+			wakeType = "incoming_sms"
+		}
+		h.triggerClientWakes(msg.To, wakeType, wakeID, deliveredIDs)
 	}
 }
 
-func (h *Hub) triggerClientWakes(explicitTarget, callID string, delivered map[string]*deviceConn) {
+func (h *Hub) triggerClientWakes(explicitTarget, wakeType, wakeID string, delivered map[string]*deviceConn) {
 	h.mu.RLock()
 	fcmStore := h.fcmStore
 	waker := h.waker
@@ -420,12 +436,12 @@ func (h *Hub) triggerClientWakes(explicitTarget, callID string, delivered map[st
 		}
 		conn, wasOnline := delivered[clientID]
 		if !wasOnline {
-			go h.dispatchFCMWake(waker, clientID, callID)
+			go h.dispatchFCMWake(waker, clientID, wakeType, wakeID)
 			continue
 		}
 
 		// Client appeared connected over WS; require a quick ACK or fall back to FCM for Doze/half-open sockets.
-		ackCh := h.registerPendingWake(clientID, callID)
+		ackCh := h.registerPendingWake(clientID, wakeID)
 		go func(id string, dc *deviceConn, ch <-chan struct{}) {
 			timer := time.NewTimer(ackTimeout)
 			defer timer.Stop()
@@ -433,26 +449,32 @@ func (h *Hub) triggerClientWakes(explicitTarget, callID string, delivered map[st
 			case <-ch:
 				return
 			case <-dc.done:
-				if !h.consumePendingWake(id, callID, ch) {
+				if !h.consumePendingWake(id, wakeID, ch) {
 					return
 				}
-				h.dispatchFCMWake(waker, id, callID)
+				h.dispatchFCMWake(waker, id, wakeType, wakeID)
 			case <-timer.C:
-				if !h.consumePendingWake(id, callID, ch) {
+				if !h.consumePendingWake(id, wakeID, ch) {
 					return
 				}
 				h.evictConn(id, dc)
-				h.dispatchFCMWake(waker, id, callID)
+				h.dispatchFCMWake(waker, id, wakeType, wakeID)
 			}
 		}(clientID, conn, ackCh)
 	}
 }
 
-func (h *Hub) dispatchFCMWake(waker CallWaker, deviceID, callID string) {
+func (h *Hub) dispatchFCMWake(waker CallWaker, deviceID, wakeType, wakeID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	if err := waker.WakeCall(ctx, deviceID, callID); err != nil {
-		log.Printf("fcm wake failed for device=%s: %v", deviceID, err)
+	var err error
+	if wakeType == "" || wakeType == "incoming_call" {
+		err = waker.WakeCall(ctx, deviceID, wakeID)
+	} else {
+		err = waker.WakeEvent(ctx, deviceID, wakeType, wakeID)
+	}
+	if err != nil {
+		log.Printf("fcm wake (%s) failed for device=%s: %v", wakeType, deviceID, err)
 	}
 }
 

@@ -22,8 +22,10 @@ import androidx.compose.material.icons.filled.BluetoothAudio
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Dialpad
+import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.FilledTonalIconToggleButton
 import androidx.compose.material3.FloatingActionButton
@@ -83,6 +85,7 @@ class CallActivity : ComponentActivity() {
                         onAnswer = { app.callController.answerActiveCall() },
                         onHangupOrReject = { app.callController.rejectOrHangupCall() },
                         onToggleMute = { app.callController.toggleMute() },
+                        onToggleRecord = { app.callController.toggleRecording() },
                         onSelectRoute = { app.callController.setAudioRoute(it) },
                         onDtmfDigit = { digit ->
                             app.callController.startDtmf(digit)
@@ -119,6 +122,7 @@ private fun CallScreen(
     onAnswer: () -> Unit,
     onHangupOrReject: () -> Unit,
     onToggleMute: () -> Unit,
+    onToggleRecord: () -> Unit,
     onSelectRoute: (AudioRouteOption) -> Unit,
     onDtmfDigit: (Char) -> Unit,
     onDtmfRelease: () -> Unit,
@@ -127,6 +131,7 @@ private fun CallScreen(
     var showKeypad by remember { mutableStateOf(false) }
     var dtmfTrail by remember { mutableStateOf("") }
     var elapsedSec by remember { mutableLongStateOf(0L) }
+    var recElapsedSec by remember { mutableLongStateOf(0L) }
 
     LaunchedEffect(call.connectedAtMs, call.phase) {
         val connectedAt = call.connectedAtMs
@@ -137,6 +142,18 @@ private fun CallScreen(
             }
         } else {
             elapsedSec = 0L
+        }
+    }
+
+    LaunchedEffect(call.isRecording, call.recordingStartedAtMs) {
+        val recStart = call.recordingStartedAtMs
+        if (call.isRecording && recStart != null) {
+            while (true) {
+                recElapsedSec = ((System.currentTimeMillis() - recStart) / 1000L).coerceAtLeast(0L)
+                delay(1_000L)
+            }
+        } else {
+            recElapsedSec = 0L
         }
     }
 
@@ -178,6 +195,13 @@ private fun CallScreen(
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (call.isRecording) {
+                    Text(
+                        text = "● REC %02d:%02d".format(recElapsedSec / 60, recElapsedSec % 60),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color(0xFFD32F2F),
+                    )
+                }
                 if (dtmfTrail.isNotEmpty()) {
                     Text(
                         text = "DTMF: $dtmfTrail",
@@ -227,6 +251,22 @@ private fun CallScreen(
                         }
                         Spacer(Modifier.height(4.dp))
                         Text("Keypad", style = MaterialTheme.typography.labelSmall)
+                    }
+
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        FilledTonalIconToggleButton(
+                            checked = call.isRecording,
+                            onCheckedChange = { onToggleRecord() },
+                            modifier = Modifier.size(60.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (call.isRecording) Icons.Default.Stop else Icons.Default.FiberManualRecord,
+                                contentDescription = if (call.isRecording) "Stop Recording" else "Record Call",
+                                tint = if (call.isRecording) Color(0xFFD32F2F) else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(if (call.isRecording) "Stop Rec" else "Record", style = MaterialTheme.typography.labelSmall)
                     }
 
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {

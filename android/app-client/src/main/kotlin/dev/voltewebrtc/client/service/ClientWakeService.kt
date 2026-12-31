@@ -95,7 +95,15 @@ class ClientWakeService : Service() {
                 transientStopJob?.cancel()
                 app.callController.forceReconnect()
                 if (!app.configStore.current().wsBackgroundEnabled) {
-                    scheduleTransientIdleStop(app)
+                    scheduleTransientIdleStop(app, delayMs = 45_000L)
+                }
+                return START_STICKY
+            }
+            ACTION_FCM_SMS_WAKE -> {
+                transientStopJob?.cancel()
+                app.callController.forceReconnect()
+                if (!app.configStore.current().wsBackgroundEnabled) {
+                    scheduleTransientIdleStop(app, delayMs = 20_000L)
                 }
                 return START_STICKY
             }
@@ -119,10 +127,10 @@ class ClientWakeService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun scheduleTransientIdleStop(app: ClientApp) {
+    private fun scheduleTransientIdleStop(app: ClientApp, delayMs: Long = 45_000L) {
         transientStopJob?.cancel()
         transientStopJob = serviceScope.launch {
-            delay(45_000L)
+            delay(delayMs)
             if (app.callController.activeCall.value == null && !app.configStore.current().wsBackgroundEnabled) {
                 app.callController.stopSignaling()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -203,9 +211,11 @@ class ClientWakeService : Service() {
         const val ACTION_START = "dev.voltewebrtc.client.ACTION_START"
         const val ACTION_STOP = "dev.voltewebrtc.client.ACTION_STOP"
         const val ACTION_FCM_WAKE = "dev.voltewebrtc.client.ACTION_FCM_WAKE"
+        const val ACTION_FCM_SMS_WAKE = "dev.voltewebrtc.client.ACTION_FCM_SMS_WAKE"
         const val ACTION_ANSWER_CALL = "dev.voltewebrtc.client.ACTION_ANSWER_CALL"
         const val ACTION_REJECT_CALL = "dev.voltewebrtc.client.ACTION_REJECT_CALL"
         const val EXTRA_CALL_ID = "call_id"
+        const val EXTRA_EVENT_ID = "event_id"
 
         fun start(context: Context) {
             ContextCompat.startForegroundService(
@@ -226,6 +236,13 @@ class ClientWakeService : Service() {
             val intent = Intent(context, ClientWakeService::class.java)
                 .setAction(ACTION_FCM_WAKE)
                 .putExtra(EXTRA_CALL_ID, callId)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun wakeForIncomingSms(context: Context, eventId: String) {
+            val intent = Intent(context, ClientWakeService::class.java)
+                .setAction(ACTION_FCM_SMS_WAKE)
+                .putExtra(EXTRA_EVENT_ID, eventId)
             ContextCompat.startForegroundService(context, intent)
         }
     }

@@ -139,6 +139,12 @@ func (f *WakeDispatcher) StartTokenRefresher(ctx context.Context) {
 
 // WakeCall sends a zero-PII high-priority FCM data message containing only type, callId, and ts.
 func (f *WakeDispatcher) WakeCall(ctx context.Context, deviceID, callID string) error {
+	return f.WakeEvent(ctx, deviceID, "incoming_call", callID)
+}
+
+// WakeEvent sends a zero-PII high-priority FCM data message for calls or SMS.
+// Never includes phone numbers, SMS body, or server URLs.
+func (f *WakeDispatcher) WakeEvent(ctx context.Context, deviceID, wakeType, eventID string) error {
 	fcmToken, ok := f.store.Lookup(deviceID)
 	if !ok {
 		return ErrNoFCMToken
@@ -148,17 +154,28 @@ func (f *WakeDispatcher) WakeCall(ctx context.Context, deviceID, callID string) 
 		return fmt.Errorf("fcm auth: %w", err)
 	}
 
+	if wakeType == "" {
+		wakeType = "incoming_call"
+	}
+	data := map[string]string{
+		"type": wakeType,
+		"ts":   strconv.FormatInt(time.Now().UnixMilli(), 10),
+	}
+	ttl := "45s"
+	if wakeType == "incoming_call" {
+		data["callId"] = eventID
+	} else {
+		data["eventId"] = eventID
+		ttl = "3600s"
+	}
+
 	msg := map[string]any{
 		"message": map[string]any{
 			"token": fcmToken,
-			"data": map[string]string{
-				"type":   "incoming_call",
-				"callId": callID,
-				"ts":     strconv.FormatInt(time.Now().UnixMilli(), 10),
-			},
+			"data":  data,
 			"android": map[string]any{
 				"priority": "HIGH",
-				"ttl":      "45s",
+				"ttl":      ttl,
 			},
 		},
 	}

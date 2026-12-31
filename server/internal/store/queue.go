@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	DefaultMaxQueuedPerTarget = 100
+	DefaultMaxQueuedPerTarget = 250
 	DefaultQueueItemTTL       = 7 * 24 * time.Hour
 )
 

@@ -18,6 +18,14 @@ object ControlAction {
     const val ICE_RESTART_REQUEST = "ice_restart_request"
 }
 
+object SmsDeliveryStatus {
+    const val RECEIVED = "received"
+    const val SENDING = "sending"
+    const val SENT = "sent"
+    const val DELIVERED = "delivered"
+    const val FAILED = "failed"
+}
+
 @Serializable
 data class EncryptedEnvelopeBody(
     val v: Int = 1,
@@ -84,7 +92,38 @@ sealed class CallPayload {
         val entries: List<CallHistoryEntry>,
     ) : CallPayload()
 
-    /** Forward-compatible extension hook for future v2 features (SMS, USSD, multi-SIM). */
+    @Serializable
+    @SerialName("sms_received")
+    data class SmsReceived(
+        val smsId: String,
+        val sender: String,
+        val body: String,
+        val receivedAtMs: Long,
+        val simSlot: Int = 0,
+        val subId: Int = -1,
+    ) : CallPayload()
+
+    @Serializable
+    @SerialName("sms_send_request")
+    data class SmsSendRequest(
+        val smsId: String,
+        val recipient: String,
+        val body: String,
+        val simSlot: Int = 0,
+        val subId: Int = -1,
+    ) : CallPayload()
+
+    @Serializable
+    @SerialName("sms_send_result")
+    data class SmsSendResult(
+        val smsId: String,
+        val status: String,
+        val errorCode: Int? = null,
+        val errorMessage: String? = null,
+        val updatedAtMs: Long,
+    ) : CallPayload()
+
+    /** Forward-compatible extension hook for future v2 features (USSD, multi-SIM). */
     @Serializable
     @SerialName("extension")
     data class Extension(
@@ -101,4 +140,5 @@ data class CallHistoryEntry(
     val startedAtMs: Long,
     val durationMs: Long = 0L,
     val outcome: String,
+    val recordingPath: String? = null,
 )

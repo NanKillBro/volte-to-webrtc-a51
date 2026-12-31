@@ -32,11 +32,18 @@ import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.automirrored.filled.CallMade
 import androidx.compose.material.icons.automirrored.filled.CallMissed
 import androidx.compose.material.icons.automirrored.filled.CallReceived
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Dialpad
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -44,6 +51,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -76,6 +84,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import dev.voltewebrtc.client.ClientApp
+import dev.voltewebrtc.client.data.SmsStore
 import dev.voltewebrtc.client.service.ClientWakeService
 import dev.voltewebrtc.client.service.FcmRegistrar
 import dev.voltewebrtc.core.protocol.CallDirection
@@ -83,20 +92,46 @@ import dev.voltewebrtc.core.protocol.CallHistoryEntry
 import dev.voltewebrtc.core.protocol.PairingQrPayload
 import dev.voltewebrtc.core.protocol.ProtocolJson
 import dev.voltewebrtc.core.signaling.ConnectionState
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
+    private val deepLinkSmsThread = MutableStateFlow<Pair<String, String>?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleSmsIntent(intent)
         val app = ClientApp.from(this)
         setContent {
             ClientTheme {
-                MainClientScreen(app = app)
+                MainClientScreen(
+                    app = app,
+                    deepLinkSmsThread = deepLinkSmsThread,
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleSmsIntent(intent)
+    }
+
+    private fun handleSmsIntent(intent: Intent?) {
+        val threadKey = intent?.getStringExtra(EXTRA_OPEN_SMS_THREAD)?.takeIf { it.isNotBlank() } ?: return
+        val address = intent.getStringExtra(EXTRA_OPEN_SMS_ADDRESS).orEmpty()
+        intent.removeExtra(EXTRA_OPEN_SMS_THREAD)
+        intent.removeExtra(EXTRA_OPEN_SMS_ADDRESS)
+        deepLinkSmsThread.value = threadKey to address
+    }
+
+    companion object {
+        const val EXTRA_OPEN_SMS_THREAD = "dev.voltewebrtc.extra.OPEN_SMS_THREAD"
+        const val EXTRA_OPEN_SMS_ADDRESS = "dev.voltewebrtc.extra.OPEN_SMS_ADDRESS"
     }
 }
 
@@ -115,13 +150,33 @@ fun ClientTheme(content: @Composable () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MainClientScreen(app: ClientApp) {
+private fun MainClientScreen(
+    app: ClientApp,
+    deepLinkSmsThread: MutableStateFlow<Pair<String, String>?>,
+) {
     val context = LocalContext.current
     val config by app.configStore.config.collectAsState()
     val wsState by app.callController.connectionState.collectAsState()
     val presence by app.callController.presence.collectAsState()
     val activeCall by app.callController.activeCall.collectAsState()
+    val smsMessages by app.smsStore.messages.collectAsState()
+    val pendingDeepLink by deepLinkSmsThread.collectAsState()
+
+    val unreadSmsCount = remember(smsMessages) {
+        smsMessages.count { it.unread && it.direction == CallDirection.INCOMING }
+    }
+
     var selectedTab by remember { mutableIntStateOf(0) }
+    var openSmsThreadKey by remember { mutableStateOf<String?>(null) }
+    var openSmsThreadAddress by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(pendingDeepLink) {
+        val target = pendingDeepLink ?: return@LaunchedEffect
+        openSmsThreadKey = target.first
+        openSmsThreadAddress = target.second
+        selectedTab = 1
+        deepLinkSmsThread.value = null
+    }
 
     LaunchedEffect(config.isPaired, config.wsBackgroundEnabled) {
         if (config.isPaired && config.wsBackgroundEnabled) {
@@ -160,12 +215,28 @@ private fun MainClientScreen(app: ClientApp) {
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Default.History, contentDescription = "Recents") },
-                    label = { Text("Recents") },
+                    icon = {
+                        BadgedBox(
+                            badge = {
+                                if (unreadSmsCount > 0) {
+                                    Badge { Text(unreadSmsCount.coerceAtMost(99).toString()) }
+                                }
+                            },
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = "Messages")
+                        }
+                    },
+                    label = { Text("Messages") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.Default.History, contentDescription = "Recents") },
+                    label = { Text("Recents") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
                     icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
                     label = { Text("Settings") },
                 )
@@ -199,9 +270,28 @@ private fun MainClientScreen(app: ClientApp) {
                     isReady = config.isPaired && presence?.gatewayOnline == true,
                     onDial = { number -> app.callController.placeOutgoingCall(number) },
                 )
-                1 -> HistoryTab(
+                1 -> MessagesTab(
+                    app = app,
+                    openThreadKey = openSmsThreadKey,
+                    openThreadAddress = openSmsThreadAddress,
+                    onOpenThread = { key, addr ->
+                        openSmsThreadKey = key
+                        openSmsThreadAddress = addr
+                    },
+                    onCloseThread = {
+                        openSmsThreadKey = null
+                        openSmsThreadAddress = null
+                    },
+                    onDialNumber = { number -> app.callController.placeOutgoingCall(number) },
+                )
+                2 -> HistoryTab(
                     app = app,
                     onDialNumber = { number -> app.callController.placeOutgoingCall(number) },
+                    onMessageNumber = { number ->
+                        openSmsThreadKey = SmsStore.normalizeThreadKey(number)
+                        openSmsThreadAddress = number
+                        selectedTab = 1
+                    },
                 )
                 else -> SettingsTab(app = app)
             }
@@ -268,8 +358,11 @@ private fun DialerTab(
 private fun HistoryTab(
     app: ClientApp,
     onDialNumber: (String) -> Unit,
+    onMessageNumber: (String) -> Unit,
 ) {
+    val context = LocalContext.current
     val entries by app.historyStore.entries.collectAsState()
+    val playback by app.recordingManager.playback.collectAsState()
     val fmt = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -301,24 +394,70 @@ private fun HistoryTab(
                     val displayName = remember(item.remoteNumber) {
                         app.contactResolver.resolveDisplayName(item.remoteNumber)
                     }
+                    val recPath = item.recordingPath?.takeIf { app.recordingManager.exists(it) }
+                    val isThisPlaying = recPath != null && playback.activePath == recPath && playback.isPlaying
+                    val isThisActive = recPath != null && playback.activePath == recPath
                     val icon = when {
                         item.outcome == "missed" -> Icons.AutoMirrored.Filled.CallMissed
                         item.direction == CallDirection.OUTGOING -> Icons.AutoMirrored.Filled.CallMade
                         else -> Icons.AutoMirrored.Filled.CallReceived
                     }
                     val iconTint = if (item.outcome == "missed") Color(0xFFD32F2F) else MaterialTheme.colorScheme.primary
-                    ListItem(
-                        modifier = Modifier.clickable(enabled = !item.remoteNumber.isNullOrBlank()) {
-                            item.remoteNumber?.let(onDialNumber)
-                        },
-                        leadingContent = { Icon(icon, contentDescription = item.outcome, tint = iconTint) },
-                        headlineContent = { Text(displayName ?: item.remoteNumber ?: "Unknown") },
-                        supportingContent = {
-                            val dur = if (item.durationMs > 0) " • ${item.durationMs / 1000}s" else ""
-                            Text("${fmt.format(Date(item.startedAtMs))} • ${item.outcome}$dur")
-                        },
-                    )
-                    HorizontalDivider()
+                    Column {
+                        ListItem(
+                            modifier = Modifier.clickable(enabled = !item.remoteNumber.isNullOrBlank()) {
+                                item.remoteNumber?.let(onDialNumber)
+                            },
+                            leadingContent = { Icon(icon, contentDescription = item.outcome, tint = iconTint) },
+                            headlineContent = { Text(displayName ?: item.remoteNumber ?: "Unknown") },
+                            supportingContent = {
+                                val dur = if (item.durationMs > 0) " • ${item.durationMs / 1000}s" else ""
+                                val recTag = if (recPath != null) " • Recorded" else ""
+                                Text("${fmt.format(Date(item.startedAtMs))} • ${item.outcome}$dur$recTag")
+                            },
+                            trailingContent = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (recPath != null) {
+                                        IconButton(onClick = { app.recordingManager.togglePlay(recPath) }) {
+                                            Icon(
+                                                if (isThisPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                                contentDescription = if (isThisPlaying) "Pause recording" else "Play recording",
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                app.recordingManager.buildShareIntent(recPath)?.let { share ->
+                                                    context.startActivity(Intent.createChooser(share, "Share Call Recording"))
+                                                }
+                                            },
+                                        ) {
+                                            Icon(Icons.Default.Share, contentDescription = "Share recording")
+                                        }
+                                        IconButton(
+                                            onClick = { app.callController.deleteRecordingForCall(item.callId, recPath) },
+                                        ) {
+                                            Icon(Icons.Default.Delete, contentDescription = "Delete recording")
+                                        }
+                                    }
+                                    if (!item.remoteNumber.isNullOrBlank()) {
+                                        IconButton(onClick = { onMessageNumber(item.remoteNumber!!) }) {
+                                            Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = "Send SMS")
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                        if (isThisActive && playback.durationMs > 0) {
+                            val progress = (playback.positionMs.toFloat() / playback.durationMs.toFloat()).coerceIn(0f, 1f)
+                            LinearProgressIndicator(
+                                progress = { progress },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp),
+                            )
+                        }
+                        HorizontalDivider()
+                    }
                 }
             }
         }
@@ -507,6 +646,48 @@ private fun SettingsTab(app: ClientApp) {
                             app.configStore.update { it.copy(mediaAudioMode = checked) }
                         },
                     )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Auto-Record Calls")
+                        Text(
+                            "Automatically record both sides locally (16 kHz WAV) when a call connects. Play or share from Recents.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    Switch(
+                        checked = config.autoRecordCalls,
+                        onCheckedChange = { checked ->
+                            app.configStore.update { it.copy(autoRecordCalls = checked) }
+                        },
+                    )
+                }
+                val historyEntries by app.historyStore.entries.collectAsState()
+                val recCount = remember(historyEntries) { app.recordingManager.listFiles().size }
+                val recSizeMb = remember(historyEntries) { app.recordingManager.totalSizeBytes() / (1024.0 * 1024.0) }
+                if (recCount > 0) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Saved Recordings: $recCount (%.1f MB)".format(recSizeMb),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        TextButton(
+                            onClick = {
+                                app.callController.deleteAllRecordings()
+                                banner = "Deleted all local call recordings"
+                            },
+                        ) {
+                            Text("Delete All")
+                        }
+                    }
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),

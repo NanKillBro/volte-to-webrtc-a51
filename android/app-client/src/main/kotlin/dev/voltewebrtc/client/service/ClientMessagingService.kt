@@ -173,10 +173,14 @@ class ClientMessagingService : FirebaseMessagingService() {
         val data = message.data
         val type = data["type"].orEmpty()
         val callId = data["callId"].orEmpty()
-        if (type != "incoming_call" || callId.isBlank()) return
+        val eventId = data["eventId"].orEmpty()
 
-        // Drop stale pushes older than carrier ring timeout (~45s).
-        if (message.sentTime > 0L && System.currentTimeMillis() - message.sentTime > STALE_WAKE_MS) {
+        val isCallWake = type == "incoming_call" && callId.isNotBlank()
+        val isSmsWake = type == "incoming_sms"
+        if (!isCallWake && !isSmsWake) return
+
+        val staleLimitMs = if (isCallWake) STALE_CALL_WAKE_MS else STALE_SMS_WAKE_MS
+        if (message.sentTime > 0L && System.currentTimeMillis() - message.sentTime > staleLimitMs) {
             return
         }
 
@@ -184,21 +188,27 @@ class ClientMessagingService : FirebaseMessagingService() {
         if (!app.configStore.current().isPaired) return
 
         // Hold a short PARTIAL_WAKE_LOCK while starting the foreground wake service so Doze cannot
-        // suspend the CPU before WSS reconnects and receives the E2EE call.offer.
+        // suspend the CPU before WSS reconnects and drains the E2EE call offer or queued SMS.
         val pm = getSystemService(PowerManager::class.java)
         val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "volteclient:fcm_wake").apply {
             setReferenceCounted(false)
             acquire(15_000L)
         }
         try {
-            app.callController.logDiag("Zero-PII FCM wake received")
-            ClientWakeService.wakeForIncomingCall(applicationContext, callId)
+            if (isCallWake) {
+                app.callController.logDiag("Zero-PII FCM call wake received")
+                ClientWakeService.wakeForIncomingCall(applicationContext, callId)
+            } else {
+                app.callController.logDiag("Zero-PII FCM SMS wake received")
+                ClientWakeService.wakeForIncomingSms(applicationContext, eventId)
+            }
         } finally {
             runCatching { if (wl.isHeld) wl.release() }
         }
     }
 
     companion object {
-        private const val STALE_WAKE_MS = 45_000L
+        private const val STALE_CALL_WAKE_MS = 45_000L
+        private const val STALE_SMS_WAKE_MS = 3_600_000L
     }
 }
