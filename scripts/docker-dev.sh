@@ -42,7 +42,7 @@ case "$cmd" in
       -v "$ROOT_DIR:/workspace" \
       -v volte-gradle-cache:/root/.gradle \
       -w /workspace/android \
-      "$IMAGE_ANDROID" gradle :shared-core:testDebugUnitTest --info
+      "$IMAGE_ANDROID" gradle :shared-core:testDebugUnitTest :app-gateway:testDebugUnitTest :app-client:testDebugUnitTest --info
     ;;
   android-apk-gateway)
     docker run --rm \

@@ -1,0 +1,569 @@
+package dev.voltewebrtc.client.ui
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Backspace
+import androidx.compose.material.icons.automirrored.filled.CallMade
+import androidx.compose.material.icons.automirrored.filled.CallMissed
+import androidx.compose.material.icons.automirrored.filled.CallReceived
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Dialpad
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import dev.voltewebrtc.client.ClientApp
+import dev.voltewebrtc.client.service.ClientWakeService
+import dev.voltewebrtc.client.service.FcmRegistrar
+import dev.voltewebrtc.core.protocol.CallDirection
+import dev.voltewebrtc.core.protocol.CallHistoryEntry
+import dev.voltewebrtc.core.protocol.PairingQrPayload
+import dev.voltewebrtc.core.protocol.ProtocolJson
+import dev.voltewebrtc.core.signaling.ConnectionState
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val app = ClientApp.from(this)
+        setContent {
+            ClientTheme {
+                MainClientScreen(app = app)
+            }
+        }
+    }
+}
+
+@Composable
+fun ClientTheme(content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val dark = isSystemInDarkTheme()
+    val scheme = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dark -> dynamicDarkColorScheme(context)
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> dynamicLightColorScheme(context)
+        dark -> darkColorScheme()
+        else -> lightColorScheme()
+    }
+    MaterialTheme(colorScheme = scheme, content = content)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MainClientScreen(app: ClientApp) {
+    val context = LocalContext.current
+    val config by app.configStore.config.collectAsState()
+    val wsState by app.callController.connectionState.collectAsState()
+    val presence by app.callController.presence.collectAsState()
+    val activeCall by app.callController.activeCall.collectAsState()
+    var selectedTab by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(config.isPaired, config.wsBackgroundEnabled) {
+        if (config.isPaired && config.wsBackgroundEnabled) {
+            ClientWakeService.start(context)
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("VoLTE Bridge") },
+                actions = {
+                    val gwOnline = presence?.gatewayOnline == true
+                    val chipText = when {
+                        !config.isPaired -> "Not Paired"
+                        wsState != ConnectionState.CONNECTED -> wsState.name
+                        gwOnline -> "A51 Online"
+                        else -> "A51 Offline"
+                    }
+                    AssistChip(
+                        onClick = { app.callController.forceReconnect() },
+                        label = { Text(chipText) },
+                        modifier = Modifier.padding(end = 8.dp),
+                    )
+                },
+            )
+        },
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Icon(Icons.Default.Dialpad, contentDescription = "Dialer") },
+                    label = { Text("Dialer") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Default.History, contentDescription = "Recents") },
+                    label = { Text("Recents") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                    label = { Text("Settings") },
+                )
+            }
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
+            if (activeCall != null) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .clickable {
+                            context.startActivity(Intent(context, CallActivity::class.java))
+                        },
+                ) {
+                    Text(
+                        text = "Active call (${activeCall!!.phase}) — tap to return",
+                        modifier = Modifier.padding(12.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+
+            when (selectedTab) {
+                0 -> DialerTab(
+                    isReady = config.isPaired && presence?.gatewayOnline == true,
+                    onDial = { number -> app.callController.placeOutgoingCall(number) },
+                )
+                1 -> HistoryTab(
+                    app = app,
+                    onDialNumber = { number -> app.callController.placeOutgoingCall(number) },
+                )
+                else -> SettingsTab(app = app)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DialerTab(
+    isReady: Boolean,
+    onDial: (String) -> Unit,
+) {
+    var number by remember { mutableStateOf("") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Text(
+                text = number.ifEmpty { "Enter number" },
+                style = MaterialTheme.typography.headlineLarge,
+                color = if (number.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.weight(1f),
+            )
+            if (number.isNotEmpty()) {
+                IconButton(onClick = { number = number.dropLast(1) }) {
+                    Icon(Icons.AutoMirrored.Filled.Backspace, contentDescription = "Backspace")
+                }
+            }
+        }
+
+        DtmfKeypadGrid(onDigitPress = { ch ->
+            if (number.length < 24) number += ch
+        })
+
+        FloatingActionButton(
+            onClick = {
+                if (number.isNotBlank()) {
+                    onDial(number)
+                }
+            },
+            shape = CircleShape,
+            containerColor = if (isReady && number.isNotBlank()) Color(0xFF2E7D32) else MaterialTheme.colorScheme.surfaceVariant,
+            contentColor = if (isReady && number.isNotBlank()) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(68.dp),
+        ) {
+            Icon(Icons.Default.Call, contentDescription = "Call", modifier = Modifier.size(30.dp))
+        }
+    }
+}
+
+@Composable
+private fun HistoryTab(
+    app: ClientApp,
+    onDialNumber: (String) -> Unit,
+) {
+    val entries by app.historyStore.entries.collectAsState()
+    val fmt = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Recent Calls (${entries.size})", style = MaterialTheme.typography.titleMedium)
+            if (entries.isNotEmpty()) {
+                TextButton(onClick = { app.historyStore.clear() }) {
+                    Text("Clear")
+                }
+            }
+        }
+        if (entries.isEmpty()) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text("No calls yet", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        } else {
+            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                items(entries, key = { it.callId }) { item: CallHistoryEntry ->
+                    val displayName = remember(item.remoteNumber) {
+                        app.contactResolver.resolveDisplayName(item.remoteNumber)
+                    }
+                    val icon = when {
+                        item.outcome == "missed" -> Icons.AutoMirrored.Filled.CallMissed
+                        item.direction == CallDirection.OUTGOING -> Icons.AutoMirrored.Filled.CallMade
+                        else -> Icons.AutoMirrored.Filled.CallReceived
+                    }
+                    val iconTint = if (item.outcome == "missed") Color(0xFFD32F2F) else MaterialTheme.colorScheme.primary
+                    ListItem(
+                        modifier = Modifier.clickable(enabled = !item.remoteNumber.isNullOrBlank()) {
+                            item.remoteNumber?.let(onDialNumber)
+                        },
+                        leadingContent = { Icon(icon, contentDescription = item.outcome, tint = iconTint) },
+                        headlineContent = { Text(displayName ?: item.remoteNumber ?: "Unknown") },
+                        supportingContent = {
+                            val dur = if (item.durationMs > 0) " • ${item.durationMs / 1000}s" else ""
+                            Text("${fmt.format(Date(item.startedAtMs))} • ${item.outcome}$dur")
+                        },
+                    )
+                    HorizontalDivider()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsTab(app: ClientApp) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val config by app.configStore.config.collectAsState()
+    val wsState by app.callController.connectionState.collectAsState()
+    val fcmStatus by FcmRegistrar.status.collectAsState()
+    val diagnostics by app.callController.diagnostics.collectAsState()
+
+    var showPairDialog by remember { mutableStateOf(false) }
+    var banner by remember { mutableStateOf("") }
+    var permRefresh by remember { mutableIntStateOf(0) }
+
+    val corePerms = remember {
+        buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+    val hasCorePerms = remember(permRefresh) {
+        corePerms.all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
+    }
+    val hasContactsPerm = remember(permRefresh) { app.contactResolver.hasPermission() }
+
+    val corePermsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { permRefresh++ }
+
+    val contactsPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { permRefresh++ }
+
+    val googleServicesPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val raw = runCatching {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                }.getOrNull()
+                if (raw.isNullOrBlank()) {
+                    banner = "Could not read selected file"
+                } else {
+                    val res = FcmRegistrar.importGoogleServicesJson(context, app.configStore, raw)
+                    banner = res.fold(
+                        onSuccess = { proj -> "Imported Firebase project: $proj" },
+                        onFailure = { err -> "Import failed: ${err.message}" },
+                    )
+                }
+            }
+        }
+    }
+
+    if (showPairDialog) {
+        PairGatewayDialog(
+            onDismiss = { showPairDialog = false },
+            onPayloadCaptured = { raw ->
+                showPairDialog = false
+                scope.launch {
+                    runCatching {
+                        val qr = ProtocolJson.decodeFromString(PairingQrPayload.serializer(), raw.trim())
+                        val res = app.apiClient.redeemPair(
+                            serverUrl = qr.wsUrl,
+                            pairCode = qr.pairCode,
+                            label = "Xiaomi 14T Pro",
+                        )
+                        app.configStore.update {
+                            it.copy(
+                                wsUrl = res.wsUrl ?: qr.wsUrl,
+                                deviceId = res.deviceId.orEmpty(),
+                                bearerToken = res.token.orEmpty(),
+                                e2eeKeyB64 = qr.e2eeKey,
+                                gatewayDeviceId = qr.gatewayDeviceId.orEmpty(),
+                            )
+                        }
+                        ClientWakeService.start(context)
+                    }.onSuccess {
+                        banner = "Paired with Galaxy A51 and connected!"
+                    }.onFailure { err ->
+                        banner = "Pairing failed: ${err.message}"
+                    }
+                }
+            },
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp)
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (banner.isNotBlank()) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Text(banner, modifier = Modifier.padding(12.dp))
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Pairing & Security", style = MaterialTheme.typography.titleMedium)
+                Text("VPS Connection: $wsState")
+                Text("Device ID: ${config.deviceId.ifBlank { "not paired" }}")
+                Text("E2EE Key FP: ${config.e2eeFingerprint().ifBlank { "none" }}")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { showPairDialog = true }) {
+                        Text(if (config.isPaired) "Re-Pair via QR" else "Scan Pairing QR")
+                    }
+                    if (config.isPaired) {
+                        OutlinedButton(
+                            onClick = {
+                                ClientWakeService.stop(context)
+                                app.configStore.clearPairing()
+                                banner = "Cleared local pairing credentials"
+                            },
+                        ) {
+                            Text("Unpair")
+                        }
+                    }
+                }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Hybrid Wake & Media", style = MaterialTheme.typography.titleMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Keep WS Connected in Background")
+                    Switch(
+                        checked = config.wsBackgroundEnabled,
+                        onCheckedChange = { enabled ->
+                            app.configStore.update { it.copy(wsBackgroundEnabled = enabled) }
+                            if (enabled && config.isPaired) {
+                                ClientWakeService.start(context)
+                            } else if (!enabled) {
+                                ClientWakeService.stop(context)
+                            }
+                        },
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Force TURN Relay-Only")
+                    Switch(
+                        checked = config.relayOnly,
+                        onCheckedChange = { checked ->
+                            app.configStore.update { it.copy(relayOnly = checked) }
+                        },
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("FCM High-Priority Wake")
+                    Switch(
+                        checked = config.fcmEnabled,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                if (enabled) {
+                                    val res = FcmRegistrar.syncRegistration(context, app.configStore, app.apiClient)
+                                    banner = res.fold(
+                                        onSuccess = { "FCM wake registered with VPS" },
+                                        onFailure = { "FCM enable failed: ${it.message}" },
+                                    )
+                                } else {
+                                    FcmRegistrar.unregister(app.configStore, app.apiClient)
+                                    banner = "FCM wake disabled"
+                                }
+                            }
+                        },
+                    )
+                }
+                Text("FCM Status: $fcmStatus", style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(onClick = { googleServicesPicker.launch(arrayOf("application/json", "*/*")) }) {
+                    Text("Import google-services.json")
+                }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Permissions & Local Privacy", style = MaterialTheme.typography.titleMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { corePermsLauncher.launch(corePerms.toTypedArray()) },
+                        enabled = !hasCorePerms,
+                    ) {
+                        Text(if (hasCorePerms) "Audio/BT/Notif OK" else "Grant Core Perms")
+                    }
+                    OutlinedButton(
+                        onClick = { contactsPermLauncher.launch(Manifest.permission.READ_CONTACTS) },
+                        enabled = !hasContactsPerm,
+                    ) {
+                        Text(if (hasContactsPerm) "Contacts OK (Local)" else "Optional Contacts")
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                                        Uri.parse("package:${context.packageName}"),
+                                    ),
+                                )
+                            }
+                        },
+                    ) {
+                        Text("Allow Lock-Screen Full-Screen Calls")
+                    }
+                }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Diagnostics (Sanitized)", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = if (diagnostics.isEmpty()) "(no events yet)" else diagnostics.takeLast(25).joinToString("\n"),
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                )
+            }
+        }
+    }
+}

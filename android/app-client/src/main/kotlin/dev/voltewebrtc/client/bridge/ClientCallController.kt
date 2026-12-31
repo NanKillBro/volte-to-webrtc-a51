@@ -1,0 +1,889 @@
+package dev.voltewebrtc.client.bridge
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.media.ToneGenerator
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.telecom.DisconnectCause
+import androidx.core.app.NotificationCompat
+import androidx.core.app.Person
+import dev.voltewebrtc.client.data.CallHistoryStore
+import dev.voltewebrtc.client.data.ClientConfigStore
+import dev.voltewebrtc.client.data.LocalContactResolver
+import dev.voltewebrtc.client.service.ClientWakeService
+import dev.voltewebrtc.client.telecom.AudioRouteOption
+import dev.voltewebrtc.client.telecom.BridgeCallConnection
+import dev.voltewebrtc.client.telecom.TelecomAccountRegistrar
+import dev.voltewebrtc.client.telecom.TelecomAudioSnapshot
+import dev.voltewebrtc.client.ui.CallActivity
+import dev.voltewebrtc.client.ui.MainActivity
+import dev.voltewebrtc.core.crypto.E2eeCipher
+import dev.voltewebrtc.core.protocol.CallDirection
+import dev.voltewebrtc.core.protocol.CallHistoryEntry
+import dev.voltewebrtc.core.protocol.CallPayload
+import dev.voltewebrtc.core.protocol.ControlAction
+import dev.voltewebrtc.core.protocol.DeviceRole
+import dev.voltewebrtc.core.protocol.PresencePayload
+import dev.voltewebrtc.core.protocol.SignalEvents
+import dev.voltewebrtc.core.signaling.ApiClient
+import dev.voltewebrtc.core.signaling.ConnectionState
+import dev.voltewebrtc.core.signaling.DecryptedSignalEvent
+import dev.voltewebrtc.core.signaling.SignalingClient
+import dev.voltewebrtc.core.signaling.SignalingConfig
+import dev.voltewebrtc.core.webrtc.AudioProfile
+import dev.voltewebrtc.core.webrtc.IceHealthState
+import dev.voltewebrtc.core.webrtc.IceServerMapper
+import dev.voltewebrtc.core.webrtc.IceTransportMode
+import dev.voltewebrtc.core.webrtc.WebRtcPeerSession
+import dev.voltewebrtc.core.webrtc.WebRtcSessionConfig
+import dev.voltewebrtc.core.webrtc.WebRtcSessionListener
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+enum class ClientCallPhase {
+    RINGING,
+    DIALING,
+    CONNECTING,
+    ACTIVE,
+}
+
+data class ClientCallUiState(
+    val callId: String,
+    val direction: String,
+    val remoteNumber: String?,
+    val displayName: String?,
+    val phase: ClientCallPhase,
+    val iceState: IceHealthState = IceHealthState.NEW,
+    val startedAtMs: Long = System.currentTimeMillis(),
+    val connectedAtMs: Long? = null,
+    val isMuted: Boolean = false,
+    val audioRoute: AudioRouteOption = AudioRouteOption.EARPIECE,
+    val bluetoothAvailable: Boolean = false,
+    val relayOnly: Boolean = false,
+)
+
+class ClientCallController(
+    private val appContext: Context,
+    private val configStore: ClientConfigStore,
+    val historyStore: CallHistoryStore,
+    val contactResolver: LocalContactResolver,
+    private val apiClient: ApiClient = ApiClient(),
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val callMutex = Mutex()
+
+    private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
+    val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
+
+    private val _presence = MutableStateFlow<PresencePayload?>(null)
+    val presence: StateFlow<PresencePayload?> = _presence.asStateFlow()
+
+    private val _activeCall = MutableStateFlow<ClientCallUiState?>(null)
+    val activeCall: StateFlow<ClientCallUiState?> = _activeCall.asStateFlow()
+
+    private val _diagnostics = MutableStateFlow<List<String>>(emptyList())
+    val diagnostics: StateFlow<List<String>> = _diagnostics.asStateFlow()
+
+    @Volatile
+    var onActiveCallChanged: ((Boolean) -> Unit)? = null
+
+    private var signalingClient: SignalingClient? = null
+    private val collectorJobs = mutableListOf<Job>()
+
+    private var currentCall: ManagedClientCall? = null
+    private var ringtone: Ringtone? = null
+    private var toneGenerator: ToneGenerator? = null
+
+    private class ManagedClientCall(
+        val callId: String,
+        val direction: String,
+        val remoteNumber: String?,
+        val displayName: String?,
+        val startedAtMs: Long,
+        var phase: ClientCallPhase,
+        var connectedAtMs: Long? = null,
+        var pendingOfferSdp: String? = null,
+        val pendingRemoteIce: MutableList<CallPayload.IceCandidate> = mutableListOf(),
+        var webRtc: WebRtcPeerSession? = null,
+        var telecomConn: BridgeCallConnection? = null,
+        var iceState: IceHealthState = IceHealthState.NEW,
+        var isMuted: Boolean = false,
+        var audioRoute: AudioRouteOption = AudioRouteOption.EARPIECE,
+        var bluetoothAvailable: Boolean = false,
+        var relayOnly: Boolean = false,
+        var ended: Boolean = false,
+    )
+
+    init {
+        ensureNotificationChannels()
+    }
+
+    fun logDiag(msg: String) {
+        val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        _diagnostics.value = (_diagnostics.value + "[$ts] $msg").takeLast(80)
+    }
+
+    fun ensureSignalingStarted() {
+        if (signalingClient != null && _connectionState.value != ConnectionState.DISCONNECTED) {
+            return
+        }
+        startSignaling()
+    }
+
+    fun startSignaling() {
+        val cfg = configStore.current()
+        if (!cfg.isPaired) {
+            logDiag("Cannot start signaling: client not paired")
+            return
+        }
+        val keyBytes = runCatching { E2eeCipher.decodeKey(cfg.e2eeKeyB64) }.getOrElse {
+            logDiag("Invalid E2EE key")
+            return
+        }
+
+        stopSignaling()
+
+        val client = SignalingClient(
+            config = SignalingConfig(
+                wsUrl = cfg.wsUrl,
+                bearerToken = cfg.bearerToken,
+                localRole = DeviceRole.CLIENT,
+                e2eeKey = keyBytes,
+            ),
+            scope = scope,
+            onDiagnostic = { logDiag("WS: $it") },
+        )
+        signalingClient = client
+
+        collectorJobs += scope.launch {
+            client.connectionState.collect { st ->
+                _connectionState.value = st
+                logDiag("Signaling -> $st")
+            }
+        }
+        collectorJobs += scope.launch {
+            client.presence.collect { p ->
+                _presence.value = p
+            }
+        }
+        collectorJobs += scope.launch {
+            client.events.collect { ev ->
+                handleSignalingEvent(ev)
+            }
+        }
+
+        client.start()
+    }
+
+    fun stopSignaling() {
+        collectorJobs.forEach { it.cancel() }
+        collectorJobs.clear()
+        signalingClient?.stop()
+        signalingClient = null
+        _connectionState.value = ConnectionState.DISCONNECTED
+        _presence.value = null
+    }
+
+    fun forceReconnect() {
+        if (signalingClient == null) {
+            startSignaling()
+        } else {
+            signalingClient?.forceReconnect()
+        }
+    }
+
+    fun placeOutgoingCall(rawNumber: String) {
+        val number = rawNumber.trim()
+        if (number.isEmpty()) return
+
+        ClientWakeService.ensureRunningForCall(appContext)
+        ensureSignalingStarted()
+
+        scope.launch {
+            callMutex.withLock {
+                if (currentCall != null && !currentCall!!.ended) {
+                    logDiag("Already in a call")
+                    return@withLock
+                }
+                val callId = UUID.randomUUID().toString()
+                val displayName = contactResolver.resolveDisplayName(number)
+                val managed = ManagedClientCall(
+                    callId = callId,
+                    direction = CallDirection.OUTGOING,
+                    remoteNumber = number,
+                    displayName = displayName,
+                    startedAtMs = System.currentTimeMillis(),
+                    phase = ClientCallPhase.DIALING,
+                    relayOnly = configStore.current().relayOnly,
+                )
+                currentCall = managed
+                publishCallUi(managed)
+                onActiveCallChanged?.invoke(true)
+
+                TelecomAccountRegistrar.placeOutgoingCall(appContext, callId, number, displayName)
+                launchCallActivity(callId)
+
+                val sent = signalingClient?.sendEncrypted(
+                    event = SignalEvents.CALL_DIAL,
+                    callId = callId,
+                    payload = CallPayload.DialRequest(number = number),
+                ) ?: false
+                if (!sent) {
+                    logDiag("Failed sending dial request (WS disconnected)")
+                    endCallLocked(managed, outcome = "failed", notifyGateway = false)
+                } else {
+                    logDiag("Sent E2EE dial request to Galaxy A51")
+                }
+            }
+        }
+    }
+
+    fun answerActiveCall() {
+        scope.launch {
+            callMutex.withLock {
+                val managed = currentCall ?: return@withLock
+                if (managed.ended || managed.phase != ClientCallPhase.RINGING) return@withLock
+                stopRinging()
+                cancelIncomingNotification()
+
+                managed.phase = ClientCallPhase.CONNECTING
+                publishCallUi(managed)
+                onActiveCallChanged?.invoke(true)
+                launchCallActivity(managed.callId)
+
+                val offerSdp = managed.pendingOfferSdp
+                if (offerSdp.isNullOrBlank()) {
+                    logDiag("No offer SDP ready yet when answering")
+                    return@withLock
+                }
+
+                val answered = startWebRtcAndAnswerLocked(managed, offerSdp)
+                if (answered) {
+                    signalingClient?.sendEncrypted(
+                        event = SignalEvents.CALL_CONTROL,
+                        callId = managed.callId,
+                        payload = CallPayload.CallControl(action = ControlAction.ACCEPT),
+                    )
+                    managed.telecomConn?.markActive()
+                    managed.phase = ClientCallPhase.ACTIVE
+                    if (managed.connectedAtMs == null) {
+                        managed.connectedAtMs = System.currentTimeMillis()
+                    }
+                    publishCallUi(managed)
+                    logDiag("Accepted incoming call and sent WebRTC answer")
+                } else {
+                    endCallLocked(managed, outcome = "failed", notifyGateway = true)
+                }
+            }
+        }
+    }
+
+    fun rejectOrHangupCall() {
+        scope.launch {
+            callMutex.withLock {
+                val managed = currentCall ?: return@withLock
+                if (managed.ended) return@withLock
+                val wasRinging = managed.phase == ClientCallPhase.RINGING
+                val outcome = when {
+                    wasRinging -> "rejected"
+                    managed.connectedAtMs != null -> "answered"
+                    else -> "canceled"
+                }
+                endCallLocked(
+                    managed = managed,
+                    outcome = outcome,
+                    notifyGateway = true,
+                    sendReject = wasRinging,
+                )
+            }
+        }
+    }
+
+    fun toggleMute() {
+        scope.launch {
+            callMutex.withLock {
+                val managed = currentCall ?: return@withLock
+                if (managed.ended) return@withLock
+                managed.isMuted = !managed.isMuted
+                managed.webRtc?.setMicrophoneMuted(managed.isMuted)
+                publishCallUi(managed)
+            }
+        }
+    }
+
+    fun setAudioRoute(option: AudioRouteOption) {
+        scope.launch {
+            callMutex.withLock {
+                val managed = currentCall ?: return@withLock
+                if (managed.ended) return@withLock
+                managed.audioRoute = option
+                val conn = managed.telecomConn
+                if (conn != null) {
+                    conn.selectRoute(option)
+                } else {
+                    applyLegacyAudioRoute(option)
+                }
+                publishCallUi(managed)
+            }
+        }
+    }
+
+    fun startDtmf(digit: Char) {
+        scope.launch {
+            val callId = callMutex.withLock { currentCall?.takeIf { !it.ended }?.callId } ?: return@launch
+            playLocalDtmf(digit)
+            signalingClient?.sendEncrypted(
+                event = SignalEvents.CALL_CONTROL,
+                callId = callId,
+                payload = CallPayload.CallControl(
+                    action = ControlAction.DTMF_START,
+                    dtmfDigit = digit.toString(),
+                ),
+            )
+        }
+    }
+
+    fun stopDtmf() {
+        scope.launch {
+            val callId = callMutex.withLock { currentCall?.takeIf { !it.ended }?.callId } ?: return@launch
+            stopLocalDtmf()
+            signalingClient?.sendEncrypted(
+                event = SignalEvents.CALL_CONTROL,
+                callId = callId,
+                payload = CallPayload.CallControl(action = ControlAction.DTMF_STOP),
+            )
+        }
+    }
+
+    fun attachTelecomConnection(conn: BridgeCallConnection) {
+        scope.launch {
+            callMutex.withLock {
+                val managed = currentCall ?: return@withLock
+                if (managed.callId == conn.callId && !managed.ended) {
+                    managed.telecomConn = conn
+                    if (managed.phase == ClientCallPhase.ACTIVE) {
+                        conn.markActive()
+                    }
+                } else {
+                    conn.finishWithCause(DisconnectCause.CANCELED)
+                }
+            }
+        }
+    }
+
+    fun onTelecomShowIncomingUi(callId: String) {
+        scope.launch {
+            callMutex.withLock {
+                val managed = currentCall ?: return@withLock
+                if (managed.callId == callId && !managed.ended && managed.phase == ClientCallPhase.RINGING) {
+                    showIncomingNotificationAndRing(managed)
+                }
+            }
+        }
+    }
+
+    fun onTelecomAudioChanged(snapshot: TelecomAudioSnapshot) {
+        scope.launch {
+            callMutex.withLock {
+                val managed = currentCall ?: return@withLock
+                if (managed.ended) return@withLock
+                managed.audioRoute = snapshot.activeRoute
+                managed.bluetoothAvailable = snapshot.bluetoothAvailable
+                publishCallUi(managed)
+            }
+        }
+    }
+
+    private suspend fun handleSignalingEvent(ev: DecryptedSignalEvent) {
+        // Acknowledge immediately so VPS cancels any pending FCM fallback and clears offline queue items.
+        signalingClient?.sendAck(wireId = ev.wireId, callId = ev.callId)
+
+        when (val payload = ev.body.payload) {
+            is CallPayload.CallOffer -> handleIncomingOffer(ev.callId, payload)
+            is CallPayload.IceCandidate -> handleRemoteIce(ev.callId, payload)
+            is CallPayload.CallControl -> handleRemoteControl(ev.callId, payload)
+            is CallPayload.MissedCall -> handleMissedCall(ev.callId, payload)
+            is CallPayload.HistorySync -> {
+                payload.entries.forEach { historyStore.record(it) }
+            }
+            else -> Unit
+        }
+    }
+
+    private suspend fun handleIncomingOffer(callId: String, offer: CallPayload.CallOffer) {
+        callMutex.withLock {
+            val existing = currentCall
+            if (existing != null && !existing.ended && existing.callId == callId) {
+                // Either outgoing call's early-media offer OR an in-call ICE restart offer!
+                existing.pendingOfferSdp = offer.sdp
+                if (existing.webRtc != null) {
+                    logDiag("Applying ICE restart offer from gateway")
+                    runCatching {
+                        val answerSdp = existing.webRtc!!.createAnswer(offer.sdp)
+                        signalingClient?.sendEncrypted(
+                            event = SignalEvents.CALL_ANSWER,
+                            callId = callId,
+                            payload = CallPayload.CallAnswer(sdp = answerSdp),
+                        )
+                    }.onFailure {
+                        logDiag("ICE restart answer failed: ${it.message}")
+                    }
+                } else if (existing.direction == CallDirection.OUTGOING) {
+                    logDiag("Received early-media WebRTC offer for outgoing call")
+                    startWebRtcAndAnswerLocked(existing, offer.sdp)
+                }
+                return
+            }
+
+            if (existing != null && !existing.ended) {
+                logDiag("Ignoring overlapping incoming offer while busy")
+                return
+            }
+
+            val displayName = contactResolver.resolveDisplayName(offer.remoteNumber)
+            val managed = ManagedClientCall(
+                callId = callId,
+                direction = CallDirection.INCOMING,
+                remoteNumber = offer.remoteNumber,
+                displayName = displayName,
+                startedAtMs = System.currentTimeMillis(),
+                phase = ClientCallPhase.RINGING,
+                pendingOfferSdp = offer.sdp,
+                relayOnly = configStore.current().relayOnly,
+            )
+            currentCall = managed
+            publishCallUi(managed)
+
+            ClientWakeService.ensureRunningForCall(appContext)
+            val addedToTelecom = TelecomAccountRegistrar.notifyIncomingCall(
+                context = appContext,
+                callId = callId,
+                remoteNumber = offer.remoteNumber,
+                displayName = displayName,
+            )
+            // Always show CallStyle full-screen incoming notification + ring immediately if Telecom skips callback.
+            if (!addedToTelecom) {
+                showIncomingNotificationAndRing(managed)
+            }
+            logDiag("Incoming call ringing via Galaxy A51")
+        }
+    }
+
+    private suspend fun handleRemoteIce(callId: String, candidate: CallPayload.IceCandidate) {
+        callMutex.withLock {
+            val managed = currentCall ?: return
+            if (managed.callId != callId || managed.ended) return
+            val rtc = managed.webRtc
+            if (rtc != null) {
+                rtc.addRemoteIceCandidate(candidate)
+            } else {
+                managed.pendingRemoteIce.add(candidate)
+            }
+        }
+    }
+
+    private suspend fun handleRemoteControl(callId: String, control: CallPayload.CallControl) {
+        callMutex.withLock {
+            val managed = currentCall ?: return
+            if (managed.callId != callId || managed.ended) return
+
+            when (control.action) {
+                ControlAction.STATE_UPDATE -> {
+                    when (control.state?.lowercase(Locale.US)) {
+                        "active" -> {
+                            managed.phase = ClientCallPhase.ACTIVE
+                            if (managed.connectedAtMs == null) {
+                                managed.connectedAtMs = System.currentTimeMillis()
+                            }
+                            managed.telecomConn?.markActive()
+                            publishCallUi(managed)
+                        }
+                        "disconnected" -> {
+                            val outcome = if (managed.connectedAtMs != null) "answered" else "missed"
+                            endCallLocked(managed, outcome = outcome, notifyGateway = false)
+                        }
+                    }
+                }
+                ControlAction.HANGUP, ControlAction.REJECT -> {
+                    val outcome = if (managed.connectedAtMs != null) "answered" else "missed"
+                    endCallLocked(managed, outcome = outcome, notifyGateway = false)
+                }
+            }
+        }
+    }
+
+    private fun handleMissedCall(callId: String, missed: CallPayload.MissedCall) {
+        val entry = CallHistoryEntry(
+            callId = callId,
+            direction = CallDirection.INCOMING,
+            remoteNumber = missed.remoteNumber,
+            startedAtMs = missed.startedAtMs,
+            durationMs = 0L,
+            outcome = "missed",
+        )
+        historyStore.record(entry)
+        postMissedCallNotification(missed.remoteNumber)
+        logDiag("Recorded missed call from gateway")
+    }
+
+    private suspend fun startWebRtcAndAnswerLocked(managed: ManagedClientCall, offerSdp: String): Boolean {
+        val cfg = configStore.current()
+        val iceServers = runCatching {
+            val creds = apiClient.fetchIceCredentials(
+                serverUrl = cfg.wsUrl,
+                bearerToken = cfg.bearerToken,
+                relayOnly = cfg.relayOnly,
+            )
+            IceServerMapper.fromCredentials(creds)
+        }.onFailure {
+            logDiag("ICE credentials fetch failed: ${it.message}")
+        }.getOrDefault(emptyList())
+
+        val transportMode = if (cfg.relayOnly && iceServers.isNotEmpty()) {
+            IceTransportMode.RELAY_ONLY
+        } else {
+            IceTransportMode.ALL
+        }
+
+        val session = try {
+            WebRtcPeerSession(
+                context = appContext,
+                config = WebRtcSessionConfig(
+                    iceServers = iceServers,
+                    transportMode = transportMode,
+                    audioProfile = AudioProfile.CLIENT_STANDARD,
+                ),
+                scope = scope,
+                listener = object : WebRtcSessionListener {
+                    override fun onLocalIceCandidate(candidate: CallPayload.IceCandidate) {
+                        signalingClient?.sendEncrypted(
+                            event = SignalEvents.CALL_ICE,
+                            callId = managed.callId,
+                            payload = candidate,
+                        )
+                    }
+
+                    override fun onIceStateChanged(state: IceHealthState) {
+                        scope.launch {
+                            callMutex.withLock {
+                                if (currentCall === managed && !managed.ended) {
+                                    managed.iceState = state
+                                    publishCallUi(managed)
+                                }
+                            }
+                        }
+                        logDiag("WebRTC ICE -> $state")
+                    }
+
+                    override fun onRequestIceRestart() {
+                        signalingClient?.sendEncrypted(
+                            event = SignalEvents.CALL_CONTROL,
+                            callId = managed.callId,
+                            payload = CallPayload.CallControl(action = ControlAction.ICE_RESTART_REQUEST),
+                        )
+                    }
+
+                    override fun onDisconnectTimeout() {
+                        scope.launch {
+                            callMutex.withLock {
+                                if (currentCall === managed && !managed.ended) {
+                                    logDiag("15s WebRTC disconnect timeout -> ending call")
+                                    endCallLocked(managed, outcome = "dropped", notifyGateway = true)
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        } catch (e: Exception) {
+            logDiag("WebRTC init failed: ${e.message}")
+            return false
+        }
+
+        managed.webRtc = session
+        val answerSdp = runCatching { session.createAnswer(offerSdp) }.getOrElse {
+            logDiag("createAnswer failed: ${it.message}")
+            return false
+        }
+
+        managed.pendingRemoteIce.forEach { session.addRemoteIceCandidate(it) }
+        managed.pendingRemoteIce.clear()
+
+        signalingClient?.sendEncrypted(
+            event = SignalEvents.CALL_ANSWER,
+            callId = managed.callId,
+            payload = CallPayload.CallAnswer(sdp = answerSdp),
+        )
+        return true
+    }
+
+    private fun endCallLocked(
+        managed: ManagedClientCall,
+        outcome: String,
+        notifyGateway: Boolean,
+        sendReject: Boolean = false,
+    ) {
+        if (managed.ended) return
+        managed.ended = true
+        stopRinging()
+        stopLocalDtmf()
+        cancelIncomingNotification()
+
+        if (notifyGateway) {
+            signalingClient?.sendEncrypted(
+                event = if (sendReject) SignalEvents.CALL_REJECT else SignalEvents.CALL_CONTROL,
+                callId = managed.callId,
+                payload = CallPayload.CallControl(
+                    action = if (sendReject) ControlAction.REJECT else ControlAction.HANGUP,
+                ),
+            )
+        }
+
+        managed.webRtc?.dispose()
+        managed.webRtc = null
+        managed.telecomConn?.finishWithCause(
+            if (notifyGateway) DisconnectCause.LOCAL else DisconnectCause.REMOTE,
+        )
+        managed.telecomConn = null
+
+        val durationMs = managed.connectedAtMs?.let { (System.currentTimeMillis() - it).coerceAtLeast(0L) } ?: 0L
+        historyStore.record(
+            CallHistoryEntry(
+                callId = managed.callId,
+                direction = managed.direction,
+                remoteNumber = managed.remoteNumber,
+                startedAtMs = managed.startedAtMs,
+                durationMs = durationMs,
+                outcome = outcome,
+            ),
+        )
+
+        if (currentCall === managed) {
+            currentCall = null
+        }
+        _activeCall.value = null
+        onActiveCallChanged?.invoke(false)
+        logDiag("Call ended ($outcome, ${durationMs / 1000}s)")
+    }
+
+    private fun publishCallUi(managed: ManagedClientCall) {
+        _activeCall.value = ClientCallUiState(
+            callId = managed.callId,
+            direction = managed.direction,
+            remoteNumber = managed.remoteNumber,
+            displayName = managed.displayName,
+            phase = managed.phase,
+            iceState = managed.iceState,
+            startedAtMs = managed.startedAtMs,
+            connectedAtMs = managed.connectedAtMs,
+            isMuted = managed.isMuted,
+            audioRoute = managed.audioRoute,
+            bluetoothAvailable = managed.bluetoothAvailable,
+            relayOnly = managed.relayOnly,
+        )
+    }
+
+    private fun showIncomingNotificationAndRing(managed: ManagedClientCall) {
+        startRinging()
+
+        val label = managed.displayName ?: managed.remoteNumber ?: "Unknown Caller"
+        val fullScreenIntent = Intent(appContext, CallActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(CallActivity.EXTRA_CALL_ID, managed.callId)
+        }
+        val fullScreenPi = PendingIntent.getActivity(
+            appContext,
+            100,
+            fullScreenIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val answerPi = PendingIntent.getService(
+            appContext,
+            101,
+            Intent(appContext, ClientWakeService::class.java).setAction(ClientWakeService.ACTION_ANSWER_CALL),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val declinePi = PendingIntent.getService(
+            appContext,
+            102,
+            Intent(appContext, ClientWakeService::class.java).setAction(ClientWakeService.ACTION_REJECT_CALL),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+        val caller = Person.Builder().setName(label).setImportant(true).build()
+        val notification = NotificationCompat.Builder(appContext, CHANNEL_INCOMING_CALL)
+            .setSmallIcon(android.R.drawable.sym_call_incoming)
+            .setContentTitle("Incoming VoLTE Bridge Call")
+            .setContentText(label)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setFullScreenIntent(fullScreenPi, true)
+            .setStyle(NotificationCompat.CallStyle.forIncomingCall(caller, declinePi, answerPi))
+            .build()
+
+        val nm = appContext.getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIF_INCOMING_CALL, notification)
+    }
+
+    private fun cancelIncomingNotification() {
+        val nm = appContext.getSystemService(NotificationManager::class.java)
+        nm.cancel(NOTIF_INCOMING_CALL)
+    }
+
+    private fun postMissedCallNotification(remoteNumber: String?) {
+        val label = contactResolver.resolveDisplayName(remoteNumber) ?: remoteNumber ?: "Unknown Caller"
+        val openPi = PendingIntent.getActivity(
+            appContext,
+            200,
+            Intent(appContext, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val notif = NotificationCompat.Builder(appContext, CHANNEL_MISSED_CALL)
+            .setSmallIcon(android.R.drawable.sym_call_missed)
+            .setContentTitle("Missed VoLTE Bridge call")
+            .setContentText(label)
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+            .build()
+        val nm = appContext.getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIF_MISSED_BASE + (System.currentTimeMillis() % 1000).toInt(), notif)
+    }
+
+    private fun launchCallActivity(callId: String) {
+        val intent = Intent(appContext, CallActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(CallActivity.EXTRA_CALL_ID, callId)
+        }
+        runCatching { appContext.startActivity(intent) }
+    }
+
+    private fun startRinging() {
+        stopRinging()
+        runCatching {
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            val rt = RingtoneManager.getRingtone(appContext, uri)
+            rt.audioAttributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            rt.isLooping = true
+            rt.play()
+            ringtone = rt
+        }
+        runCatching {
+            val pattern = longArrayOf(0, 600, 1000)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = appContext.getSystemService(VibratorManager::class.java)
+                vm?.defaultVibrator?.vibrate(VibrationEffect.createWaveform(pattern, 0))
+            } else {
+                @Suppress("DEPRECATION")
+                appContext.getSystemService(Vibrator::class.java)
+                    ?.vibrate(VibrationEffect.createWaveform(pattern, 0))
+            }
+        }
+    }
+
+    private fun stopRinging() {
+        runCatching { ringtone?.stop() }
+        ringtone = null
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                appContext.getSystemService(VibratorManager::class.java)?.defaultVibrator?.cancel()
+            } else {
+                @Suppress("DEPRECATION")
+                appContext.getSystemService(Vibrator::class.java)?.cancel()
+            }
+        }
+    }
+
+    private fun applyLegacyAudioRoute(option: AudioRouteOption) {
+        val am = appContext.getSystemService(AudioManager::class.java) ?: return
+        am.mode = AudioManager.MODE_IN_COMMUNICATION
+        @Suppress("DEPRECATION")
+        am.isSpeakerphoneOn = (option == AudioRouteOption.SPEAKER)
+    }
+
+    private fun playLocalDtmf(digit: Char) {
+        val tone = when (digit) {
+            '0' -> ToneGenerator.TONE_DTMF_0
+            '1' -> ToneGenerator.TONE_DTMF_1
+            '2' -> ToneGenerator.TONE_DTMF_2
+            '3' -> ToneGenerator.TONE_DTMF_3
+            '4' -> ToneGenerator.TONE_DTMF_4
+            '5' -> ToneGenerator.TONE_DTMF_5
+            '6' -> ToneGenerator.TONE_DTMF_6
+            '7' -> ToneGenerator.TONE_DTMF_7
+            '8' -> ToneGenerator.TONE_DTMF_8
+            '9' -> ToneGenerator.TONE_DTMF_9
+            '*' -> ToneGenerator.TONE_DTMF_S
+            '#' -> ToneGenerator.TONE_DTMF_P
+            else -> return
+        }
+        runCatching {
+            if (toneGenerator == null) {
+                toneGenerator = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 70)
+            }
+            toneGenerator?.startTone(tone, 200)
+        }
+    }
+
+    private fun stopLocalDtmf() {
+        runCatching { toneGenerator?.stopTone() }
+    }
+
+    private fun ensureNotificationChannels() {
+        val nm = appContext.getSystemService(NotificationManager::class.java)
+        if (nm.getNotificationChannel(CHANNEL_INCOMING_CALL) == null) {
+            val ch = NotificationChannel(
+                CHANNEL_INCOMING_CALL,
+                "Incoming Calls",
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                description = "Full-screen incoming VoLTE Bridge call alerts"
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                setSound(null, null) // Ringtone managed directly so answer/hangup stops it instantly.
+            }
+            nm.createNotificationChannel(ch)
+        }
+        if (nm.getNotificationChannel(CHANNEL_MISSED_CALL) == null) {
+            val ch = NotificationChannel(
+                CHANNEL_MISSED_CALL,
+                "Missed Calls",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            )
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    companion object {
+        private const val CHANNEL_INCOMING_CALL = "volte_client_incoming_call"
+        private const val CHANNEL_MISSED_CALL = "volte_client_missed_call"
+        private const val NOTIF_INCOMING_CALL = 2001
+        private const val NOTIF_MISSED_BASE = 2100
+    }
+}
