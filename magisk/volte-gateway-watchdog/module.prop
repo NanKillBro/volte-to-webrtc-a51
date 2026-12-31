@@ -1,0 +1,6 @@
+id=volte-gateway-watchdog
+name=VoLTE-to-WebRTC Gateway Watchdog
+version=v0.1.0
+versionCode=1
+author=NanKill
+description=Keeps dev.voltewebrtc.gateway alive on wall-mounted Galaxy A51 and exempts it from Doze.

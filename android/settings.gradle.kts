@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "VolteToWebRTC"
 include(":shared-core")
+include(":app-gateway")
