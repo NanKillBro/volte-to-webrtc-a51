@@ -1,0 +1,24 @@
+services:
+  volte-server:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      # Reverse-proxied via Caddy/Nginx TLS on VPS (8085 avoids colliding with BlowUnlock on 8080)
+      - "127.0.0.1:8085:8080"
+      # Embedded STUN/TURN UDP listener + bounded media relay range
+      - "3478:3478/udp"
+      - "49152-49252:49152-49252/udp"
+    volumes:
+      - volte-data:/data
+      # Optional: mount least-privilege FCM service account JSON read-only
+      # - ./fcm-service-account.json:/etc/volte/fcm-service-account.json:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  volte-data:
