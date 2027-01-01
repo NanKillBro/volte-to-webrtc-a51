@@ -1,5 +1,6 @@
 package dev.voltewebrtc.client.sms
 
+import dev.voltewebrtc.client.data.LocalContactResolver
 import dev.voltewebrtc.client.data.SmsStore
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
@@ -22,5 +23,11 @@ class SmsHelpersTest {
         assertEquals("0901234567", SmsStore.normalizeThreadKey("0901-234-567"))
         assertEquals("vietcombank", SmsStore.normalizeThreadKey("Vietcombank"))
         assertEquals("900", SmsStore.normalizeThreadKey("900"))
+    }
+
+    @Test
+    fun `folds Vietnamese diacritics for local contact search`() {
+        assertEquals("nguyen van dat", LocalContactResolver.foldDiacritics("Nguyễn Văn Đạt"))
+        assertEquals("tran thi hoa", LocalContactResolver.foldDiacritics("Trần Thị Hoa"))
     }
 }

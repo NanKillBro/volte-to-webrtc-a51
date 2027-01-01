@@ -26,9 +26,12 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Badge
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -53,6 +56,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.voltewebrtc.client.ClientApp
+import dev.voltewebrtc.client.data.LocalContact
 import dev.voltewebrtc.client.data.SmsMessageRecord
 import dev.voltewebrtc.client.data.SmsStore
 import dev.voltewebrtc.client.data.SmsThreadSummary
@@ -78,6 +82,7 @@ fun MessagesTab(
 
     if (showComposeDialog) {
         NewSmsDialog(
+            app = app,
             onDismiss = { showComposeDialog = false },
             onSend = { recipient, body ->
                 showComposeDialog = false
@@ -133,6 +138,7 @@ private fun SmsThreadListScreen(
     onNewMessage: () -> Unit,
 ) {
     val fmt = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
+    val syncState by app.callController.smsSyncState.collectAsState()
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -144,11 +150,34 @@ private fun SmsThreadListScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text("SMS Messages (${threads.size})", style = MaterialTheme.typography.titleMedium)
-                if (threads.isNotEmpty()) {
-                    TextButton(onClick = { app.smsStore.clearAll() }) {
-                        Text("Clear")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (syncState.syncing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier
+                                .size(20.dp)
+                                .padding(end = 4.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        IconButton(onClick = { app.callController.requestSmsHistorySync() }) {
+                            Icon(Icons.Default.Sync, contentDescription = "Sync SMS history from A51")
+                        }
+                    }
+                    if (threads.isNotEmpty()) {
+                        TextButton(onClick = { app.smsStore.clearAll() }) {
+                            Text("Clear")
+                        }
                     }
                 }
+            }
+
+            if (syncState.statusText.isNotBlank()) {
+                Text(
+                    text = syncState.statusText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                )
             }
 
             if (threads.isEmpty()) {
@@ -164,6 +193,13 @@ private fun SmsThreadListScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Spacer(Modifier.height(12.dp))
+                    Button(
+                        onClick = { app.callController.requestSmsHistorySync() },
+                        enabled = !syncState.syncing,
+                    ) {
+                        Text(if (syncState.syncing) "Syncing..." else "Sync SMS History from A51")
+                    }
                 }
             } else {
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
@@ -445,11 +481,24 @@ private fun SmsThreadScreen(
 
 @Composable
 private fun NewSmsDialog(
+    app: ClientApp,
     onDismiss: () -> Unit,
     onSend: (recipient: String, body: String) -> Unit,
 ) {
     var recipient by remember { mutableStateOf("") }
     var body by remember { mutableStateOf("") }
+    var suggestions by remember { mutableStateOf<List<LocalContact>>(emptyList()) }
+
+    LaunchedEffect(recipient) {
+        val q = recipient.trim()
+        suggestions = if (q.isNotEmpty() && app.contactResolver.hasPermission()) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                app.contactResolver.searchContacts(q, limit = 4)
+            }
+        } else {
+            emptyList()
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -459,10 +508,28 @@ private fun NewSmsDialog(
                 OutlinedTextField(
                     value = recipient,
                     onValueChange = { recipient = it },
-                    label = { Text("Phone number") },
+                    label = { Text("Name or phone number") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (suggestions.isNotEmpty()) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        suggestions.forEach { contact ->
+                            ListItem(
+                                modifier = Modifier.clickable {
+                                    recipient = contact.primaryNumber
+                                    suggestions = emptyList()
+                                },
+                                headlineContent = {
+                                    Text(contact.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                },
+                                supportingContent = {
+                                    Text(contact.primaryNumber, style = MaterialTheme.typography.bodySmall)
+                                },
+                            )
+                        }
+                    }
+                }
                 OutlinedTextField(
                     value = body,
                     onValueChange = { body = it },

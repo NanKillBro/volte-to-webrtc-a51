@@ -19,6 +19,7 @@ cmd appops set "$PKG" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
 # Grant SMS permissions & bypass dead-screen short-code confirmation popups for SMS relay.
 pm grant "$PKG" android.permission.RECEIVE_SMS >/dev/null 2>&1 || true
 pm grant "$PKG" android.permission.SEND_SMS >/dev/null 2>&1 || true
+pm grant "$PKG" android.permission.READ_SMS >/dev/null 2>&1 || true
 settings put global sms_short_code_confirmation 2 >/dev/null 2>&1 || true
 
 while true; do

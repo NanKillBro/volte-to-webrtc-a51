@@ -123,6 +123,23 @@ sealed class CallPayload {
         val updatedAtMs: Long,
     ) : CallPayload()
 
+    @Serializable
+    @SerialName("sms_sync_request")
+    data class SmsSyncRequest(
+        val syncId: String,
+        val limit: Int = 300,
+        val sinceTimestampMs: Long = 0L,
+    ) : CallPayload()
+
+    @Serializable
+    @SerialName("sms_sync_batch")
+    data class SmsSyncBatch(
+        val syncId: String,
+        val batchIndex: Int,
+        val totalBatches: Int,
+        val items: List<SmsHistoryItem>,
+    ) : CallPayload()
+
     /** Forward-compatible extension hook for future v2 features (USSD, multi-SIM). */
     @Serializable
     @SerialName("extension")
@@ -141,4 +158,15 @@ data class CallHistoryEntry(
     val durationMs: Long = 0L,
     val outcome: String,
     val recordingPath: String? = null,
+)
+
+@Serializable
+data class SmsHistoryItem(
+    val gatewaySmsId: Long,
+    val address: String,
+    val body: String,
+    val direction: String,
+    val timestampMs: Long,
+    val subId: Int = -1,
+    val read: Boolean = true,
 )

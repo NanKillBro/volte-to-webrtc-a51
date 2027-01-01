@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -29,11 +31,32 @@ object FcmRegistrar {
     private val _status = MutableStateFlow("Not configured")
     val status: StateFlow<String> = _status.asStateFlow()
 
+    private val syncMutex = Mutex()
+    @Volatile
+    private var syncedTokenThisSession: String? = null
+
     fun ensureInitialized(context: Context, store: ClientConfigStore): Boolean {
         val appCtx = context.applicationContext
-        if (isAvailable(appCtx)) return true
-        val saved = store.current().firebaseConfig ?: return false
-        return initializeWithConfig(appCtx, saved)
+        val initialized = if (isAvailable(appCtx)) {
+            true
+        } else {
+            val saved = store.current().firebaseConfig
+            if (saved != null) initializeWithConfig(appCtx, saved) else false
+        }
+        refreshStatusFromStore(initialized, store)
+        return initialized
+    }
+
+    private fun refreshStatusFromStore(initialized: Boolean, store: ClientConfigStore) {
+        val cfg = store.current()
+        _status.value = when {
+            !initialized -> "Not configured"
+            !cfg.isPaired -> "Firebase ready (pair client first)"
+            !cfg.fcmEnabled -> "Off (Firebase ready)"
+            syncedTokenThisSession != null && syncedTokenThisSession == cfg.fcmToken -> "Ready (registered with VPS)"
+            cfg.fcmToken.isNotBlank() -> "Ready (verifying with VPS...)"
+            else -> "Pending registration..."
+        }
     }
 
     fun isAvailable(context: Context): Boolean {
@@ -79,6 +102,7 @@ object FcmRegistrar {
             val appCtx = context.applicationContext
             runCatching { FirebaseApp.getApps(appCtx).forEach { it.delete() } }
             check(initializeWithConfig(appCtx, cfg)) { "FirebaseApp initialization failed" }
+            syncedTokenThisSession = null
             _status.value = "Imported (${cfg.projectId})"
             cfg.projectId
         }
@@ -111,11 +135,33 @@ object FcmRegistrar {
         }
     }
 
+    /**
+     * Automatically ensures the FCM token is registered with the VPS on app startup or
+     * network/WS reconnect without requiring the user to toggle FCM off and on.
+     */
+    suspend fun autoSyncIfEnabled(
+        context: Context,
+        store: ClientConfigStore,
+        apiClient: ApiClient,
+        force: Boolean = false,
+    ): Result<Unit> {
+        val cfg = store.current()
+        if (!cfg.isPaired || !cfg.fcmEnabled) {
+            refreshStatusFromStore(ensureInitialized(context, store), store)
+            return Result.success(Unit)
+        }
+        if (!force && syncedTokenThisSession != null && syncedTokenThisSession == cfg.fcmToken) {
+            _status.value = "Ready (registered with VPS)"
+            return Result.success(Unit)
+        }
+        return syncRegistration(context, store, apiClient)
+    }
+
     suspend fun syncRegistration(
         context: Context,
         store: ClientConfigStore,
         apiClient: ApiClient,
-    ): Result<Unit> {
+    ): Result<Unit> = syncMutex.withLock {
         if (!ensureInitialized(context, store)) {
             _status.value = "Import google-services.json first"
             return Result.failure(IllegalStateException("Firebase not initialized"))
@@ -128,25 +174,41 @@ object FcmRegistrar {
         _status.value = "Registering FCM token..."
         val token = fetchToken(context)
         if (token.isNullOrBlank()) {
-            _status.value = "Failed getting FCM token"
+            _status.value = if (cfg.fcmToken.isNotBlank()) {
+                "Waiting for FCM token refresh..."
+            } else {
+                "Failed getting FCM token"
+            }
             return Result.failure(IllegalStateException("Could not obtain FCM token"))
         }
         return runCatching {
             apiClient.registerFcmToken(cfg.wsUrl, cfg.bearerToken, token)
             store.update { it.copy(fcmEnabled = true, fcmToken = token) }
+            syncedTokenThisSession = token
             _status.value = "Ready (registered with VPS)"
         }.onFailure { err ->
+            syncedTokenThisSession = null
             _status.value = "FCM sync error: ${err.message}"
         }
     }
 
-    suspend fun unregister(store: ClientConfigStore, apiClient: ApiClient) {
+    suspend fun unregister(store: ClientConfigStore, apiClient: ApiClient) = syncMutex.withLock {
         val cfg = store.current()
         if (cfg.isPaired) {
             runCatching { apiClient.unregisterFcmToken(cfg.wsUrl, cfg.bearerToken) }
         }
+        syncedTokenThisSession = null
         store.update { it.copy(fcmEnabled = false) }
         _status.value = "Off"
+    }
+
+    internal fun markTokenSynced(token: String) {
+        syncedTokenThisSession = token
+        _status.value = "Ready (registered with VPS)"
+    }
+
+    internal fun markTokenNeedsSync() {
+        syncedTokenThisSession = null
     }
 }
 
@@ -156,11 +218,13 @@ class ClientMessagingService : FirebaseMessagingService() {
     override fun onNewToken(token: String) {
         val app = ClientApp.from(this)
         val cfg = app.configStore.update { it.copy(fcmToken = token) }
+        FcmRegistrar.markTokenNeedsSync()
         app.callController.logDiag("Refreshed FCM token")
         if (cfg.fcmEnabled && cfg.isPaired) {
             scope.launch {
                 runCatching {
                     app.apiClient.registerFcmToken(cfg.wsUrl, cfg.bearerToken, token)
+                    FcmRegistrar.markTokenSynced(token)
                     app.callController.logDiag("Synced refreshed FCM token with VPS")
                 }.onFailure {
                     app.callController.logDiag("Failed syncing refreshed FCM token: ${it.message}")

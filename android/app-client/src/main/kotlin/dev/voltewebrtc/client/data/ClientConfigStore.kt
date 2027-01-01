@@ -26,6 +26,7 @@ data class ClientConfig(
     val mediaAudioMode: Boolean = false,
     val autoRecordCalls: Boolean = false,
     val wsBackgroundEnabled: Boolean = true,
+    val wsBackgroundWifiOnly: Boolean = true,
     val fcmEnabled: Boolean = false,
     val fcmToken: String = "",
     val firebaseConfig: FirebaseClientConfig? = null,
@@ -79,6 +80,7 @@ class ClientConfigStore(context: Context) {
             mediaAudioMode = prefs.getBoolean(KEY_MEDIA_AUDIO, false),
             autoRecordCalls = prefs.getBoolean(KEY_AUTO_RECORD_CALLS, false),
             wsBackgroundEnabled = prefs.getBoolean(KEY_WS_BG, true),
+            wsBackgroundWifiOnly = prefs.getBoolean(KEY_WS_BG_WIFI_ONLY, true),
             fcmEnabled = prefs.getBoolean(KEY_FCM_ENABLED, false),
             fcmToken = prefs.getString(KEY_FCM_TOKEN, "") ?: "",
             firebaseConfig = fbCfg,
@@ -99,6 +101,7 @@ class ClientConfigStore(context: Context) {
             .putBoolean(KEY_MEDIA_AUDIO, cfg.mediaAudioMode)
             .putBoolean(KEY_AUTO_RECORD_CALLS, cfg.autoRecordCalls)
             .putBoolean(KEY_WS_BG, cfg.wsBackgroundEnabled)
+            .putBoolean(KEY_WS_BG_WIFI_ONLY, cfg.wsBackgroundWifiOnly)
             .putBoolean(KEY_FCM_ENABLED, cfg.fcmEnabled)
             .putString(KEY_FCM_TOKEN, cfg.fcmToken.trim())
             .putString(KEY_FIREBASE_CONFIG, fbJson)
@@ -116,6 +119,7 @@ class ClientConfigStore(context: Context) {
         private const val KEY_MEDIA_AUDIO = "media_audio_mode"
         private const val KEY_AUTO_RECORD_CALLS = "auto_record_calls"
         private const val KEY_WS_BG = "ws_bg_enabled"
+        private const val KEY_WS_BG_WIFI_ONLY = "ws_bg_wifi_only"
         private const val KEY_FCM_ENABLED = "fcm_enabled"
         private const val KEY_FCM_TOKEN = "fcm_token"
         private const val KEY_FIREBASE_CONFIG = "firebase_config_json"

@@ -33,6 +33,8 @@ object SignalEvents {
     const val SMS_RECEIVED = "sms.received"
     const val SMS_SEND_REQUEST = "sms.send_request"
     const val SMS_SEND_RESULT = "sms.send_result"
+    const val SMS_SYNC_REQUEST = "sms.sync_request"
+    const val SMS_SYNC_BATCH = "sms.sync_batch"
 
     // Events allowed to arrive with older timestamps when drained from VPS OfflineQueue.
     val OFFLINE_REPLAYABLE_EVENTS: Set<String> = setOf(

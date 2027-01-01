@@ -41,6 +41,24 @@ class CallHistoryStore(context: Context) {
         }
     }
 
+    fun updateRecordingPath(callId: String, expectedOldPath: String?, newPath: String) {
+        synchronized(lock) {
+            var changed = false
+            val updated = _entries.value.map {
+                if (it.callId == callId && (expectedOldPath == null || it.recordingPath == expectedOldPath)) {
+                    changed = true
+                    it.copy(recordingPath = newPath)
+                } else {
+                    it
+                }
+            }
+            if (changed) {
+                saveLocked(updated)
+                _entries.value = updated
+            }
+        }
+    }
+
     fun clearAllRecordingPaths() {
         synchronized(lock) {
             val updated = _entries.value.map {

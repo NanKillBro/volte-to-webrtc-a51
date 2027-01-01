@@ -34,6 +34,7 @@ import androidx.compose.material.icons.automirrored.filled.CallMissed
 import androidx.compose.material.icons.automirrored.filled.CallReceived
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Dialpad
 import androidx.compose.material.icons.filled.History
@@ -84,6 +85,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import dev.voltewebrtc.client.ClientApp
+import dev.voltewebrtc.client.data.LocalContact
 import dev.voltewebrtc.client.data.SmsStore
 import dev.voltewebrtc.client.service.ClientWakeService
 import dev.voltewebrtc.client.service.FcmRegistrar
@@ -178,9 +180,9 @@ private fun MainClientScreen(
         deepLinkSmsThread.value = null
     }
 
-    LaunchedEffect(config.isPaired, config.wsBackgroundEnabled) {
-        if (config.isPaired && config.wsBackgroundEnabled) {
-            ClientWakeService.start(context)
+    LaunchedEffect(config.isPaired, config.wsBackgroundEnabled, config.wsBackgroundWifiOnly) {
+        if (config.isPaired) {
+            app.evaluateNetworkPolicy()
         }
     }
 
@@ -231,12 +233,18 @@ private fun MainClientScreen(
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Default.History, contentDescription = "Recents") },
-                    label = { Text("Recents") },
+                    icon = { Icon(Icons.Default.Contacts, contentDescription = "Contacts") },
+                    label = { Text("Contacts") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
+                    icon = { Icon(Icons.Default.History, contentDescription = "Recents") },
+                    label = { Text("Recents") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 4,
+                    onClick = { selectedTab = 4 },
                     icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
                     label = { Text("Settings") },
                 )
@@ -267,6 +275,7 @@ private fun MainClientScreen(
 
             when (selectedTab) {
                 0 -> DialerTab(
+                    app = app,
                     isReady = config.isPaired && presence?.gatewayOnline == true,
                     onDial = { number -> app.callController.placeOutgoingCall(number) },
                 )
@@ -284,7 +293,16 @@ private fun MainClientScreen(
                     },
                     onDialNumber = { number -> app.callController.placeOutgoingCall(number) },
                 )
-                2 -> HistoryTab(
+                2 -> ContactsTab(
+                    app = app,
+                    onDialNumber = { number -> app.callController.placeOutgoingCall(number) },
+                    onMessageNumber = { number ->
+                        openSmsThreadKey = SmsStore.normalizeThreadKey(number)
+                        openSmsThreadAddress = number
+                        selectedTab = 1
+                    },
+                )
+                3 -> HistoryTab(
                     app = app,
                     onDialNumber = { number -> app.callController.placeOutgoingCall(number) },
                     onMessageNumber = { number ->
@@ -301,10 +319,22 @@ private fun MainClientScreen(
 
 @Composable
 private fun DialerTab(
+    app: ClientApp,
     isReady: Boolean,
     onDial: (String) -> Unit,
 ) {
     var number by remember { mutableStateOf("") }
+    var matchingContacts by remember { mutableStateOf<List<LocalContact>>(emptyList()) }
+
+    LaunchedEffect(number) {
+        matchingContacts = if (number.length >= 2 && app.contactResolver.hasPermission()) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                app.contactResolver.searchContacts(number, limit = 2)
+            }
+        } else {
+            emptyList()
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -313,23 +343,55 @@ private fun DialerTab(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            Text(
-                text = number.ifEmpty { "Enter number" },
-                style = MaterialTheme.typography.headlineLarge,
-                color = if (number.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.weight(1f),
-            )
-            if (number.isNotEmpty()) {
-                IconButton(onClick = { number = number.dropLast(1) }) {
-                    Icon(Icons.AutoMirrored.Filled.Backspace, contentDescription = "Backspace")
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Text(
+                    text = number.ifEmpty { "Enter number" },
+                    style = MaterialTheme.typography.headlineLarge,
+                    color = if (number.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.weight(1f),
+                )
+                if (number.isNotEmpty()) {
+                    IconButton(onClick = { number = number.dropLast(1) }) {
+                        Icon(Icons.AutoMirrored.Filled.Backspace, contentDescription = "Backspace")
+                    }
+                }
+            }
+
+            if (matchingContacts.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                matchingContacts.forEach { contact ->
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp)
+                            .clickable { onDial(contact.primaryNumber) },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(contact.displayName, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    contact.primaryNumber,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Icon(Icons.Default.Call, contentDescription = "Call contact")
+                        }
+                    }
                 }
             }
         }
@@ -545,7 +607,11 @@ private fun SettingsTab(app: ClientApp) {
                                 gatewayDeviceId = qr.gatewayDeviceId.orEmpty(),
                             )
                         }
-                        ClientWakeService.start(context)
+                        app.evaluateNetworkPolicy()
+                        app.callController.ensureSignalingStarted()
+                        if (FcmRegistrar.ensureInitialized(context, app.configStore)) {
+                            FcmRegistrar.syncRegistration(context, app.configStore, app.apiClient)
+                        }
                     }.onSuccess {
                         banner = "Paired with Galaxy A51 and connected!"
                     }.onFailure { err ->
@@ -608,12 +674,38 @@ private fun SettingsTab(app: ClientApp) {
                         onCheckedChange = { enabled ->
                             app.configStore.update { it.copy(wsBackgroundEnabled = enabled) }
                             if (enabled && config.isPaired) {
-                                ClientWakeService.start(context)
+                                app.evaluateNetworkPolicy()
                             } else if (!enabled) {
                                 ClientWakeService.stop(context)
+                                app.callController.onBackgroundPolicyChanged()
                             }
                         },
                     )
+                }
+                if (config.wsBackgroundEnabled) {
+                    val onWifi = remember(wsState, config.wsBackgroundWifiOnly) {
+                        ClientWakeService.isWifiActive(context)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Wi-Fi Only Background WS")
+                            Text(
+                                "Pause background WS on 4G/5G to save battery (uses FCM wake on cellular). Current: ${if (onWifi) "Wi-Fi" else "Cellular / Other"}",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        Switch(
+                            checked = config.wsBackgroundWifiOnly,
+                            onCheckedChange = { wifiOnly ->
+                                app.configStore.update { it.copy(wsBackgroundWifiOnly = wifiOnly) }
+                                app.evaluateNetworkPolicy()
+                            },
+                        )
+                    }
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -655,7 +747,7 @@ private fun SettingsTab(app: ClientApp) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Auto-Record Calls")
                         Text(
-                            "Automatically record both sides locally (16 kHz WAV) when a call connects. Play or share from Recents.",
+                            "Automatically record both sides locally (16 kHz M4A, ~0.24 MB/min) when a call connects. Play or share from Recents.",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }

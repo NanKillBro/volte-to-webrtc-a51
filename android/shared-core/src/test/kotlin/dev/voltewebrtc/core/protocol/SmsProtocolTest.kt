@@ -52,4 +52,55 @@ class SmsProtocolTest {
         // Outgoing sms.send_request is live-only and rejects stale 2-day-old replay.
         assertFalse(guard.accept(DeviceRole.CLIENT, SignalEvents.SMS_SEND_REQUEST, "nonce-req-1", twoDaysAgo))
     }
+
+    @Test
+    fun `encrypts and decrypts SMS history sync request and batch payloads`() {
+        val cipher = E2eeCipher(E2eeCipher.generateKey())
+        val reqBody = EncryptedEnvelopeBody(
+            callId = "sync-1",
+            event = SignalEvents.SMS_SYNC_REQUEST,
+            ts = 1_767_200_000_000L,
+            payload = CallPayload.SmsSyncRequest(syncId = "sync-1", limit = 300),
+        )
+        val encReq = cipher.encryptBody(reqBody, DeviceRole.CLIENT)
+        val decReq = cipher.decryptBody(
+            ciphertextB64 = encReq.ciphertextB64,
+            nonceB64 = encReq.nonceB64,
+            expectedEvent = SignalEvents.SMS_SYNC_REQUEST,
+            expectedCallId = "sync-1",
+            senderRole = DeviceRole.CLIENT,
+        )
+        assertEquals(reqBody, decReq)
+
+        val batchBody = EncryptedEnvelopeBody(
+            callId = "sync-1",
+            event = SignalEvents.SMS_SYNC_BATCH,
+            ts = 1_767_200_000_500L,
+            payload = CallPayload.SmsSyncBatch(
+                syncId = "sync-1",
+                batchIndex = 0,
+                totalBatches = 2,
+                items = listOf(
+                    SmsHistoryItem(
+                        gatewaySmsId = 101L,
+                        address = "+84901234567",
+                        body = "Xin chào từ Galaxy A51",
+                        direction = CallDirection.INCOMING,
+                        timestampMs = 1_767_100_000_000L,
+                        subId = 2,
+                        read = true,
+                    ),
+                ),
+            ),
+        )
+        val encBatch = cipher.encryptBody(batchBody, DeviceRole.GATEWAY)
+        val decBatch = cipher.decryptBody(
+            ciphertextB64 = encBatch.ciphertextB64,
+            nonceB64 = encBatch.nonceB64,
+            expectedEvent = SignalEvents.SMS_SYNC_BATCH,
+            expectedCallId = "sync-1",
+            senderRole = DeviceRole.GATEWAY,
+        )
+        assertEquals(batchBody, decBatch)
+    }
 }

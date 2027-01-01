@@ -10,11 +10,13 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import dev.voltewebrtc.client.ClientApp
+import dev.voltewebrtc.client.data.ClientConfig
 import dev.voltewebrtc.client.ui.MainActivity
 import dev.voltewebrtc.core.signaling.ConnectionState
 import kotlinx.coroutines.CoroutineScope
@@ -30,10 +32,12 @@ class ClientWakeService : Service() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var transientStopJob: Job? = null
+    private var transientWakeUntilMs: Long = 0L
     private var inCallMode = false
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         ensureChannel()
         val app = ClientApp.from(this)
         promoteForeground(inCall = false, statusText = "Connecting to VoLTE Bridge...")
@@ -45,9 +49,9 @@ class ClientWakeService : Service() {
                     transientStopJob?.cancel()
                     promoteForeground(inCall = true, statusText = "VoLTE Bridge call in progress")
                 } else {
-                    promoteForeground(inCall = false, statusText = statusTextFor(app.callController.connectionState.value))
-                    if (!app.configStore.current().wsBackgroundEnabled) {
-                        scheduleTransientIdleStop(app)
+                    promoteForeground(inCall = false, statusText = statusTextFor(app.callController.connectionState.value, app.configStore.current()))
+                    if (!shouldKeepBackgroundWs(this@ClientWakeService, app.configStore.current())) {
+                        scheduleTransientIdleStop(app, delayMs = 20_000L)
                     }
                 }
             }
@@ -56,7 +60,7 @@ class ClientWakeService : Service() {
         serviceScope.launch {
             app.callController.connectionState.collect { st ->
                 if (!inCallMode) {
-                    updateNotification(statusTextFor(st))
+                    updateNotification(statusTextFor(st, app.configStore.current()))
                 }
             }
         }
@@ -66,7 +70,15 @@ class ClientWakeService : Service() {
             connectivityManager = cm
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    app.callController.forceReconnect()
+                    serviceScope.launch { handleNetworkPolicyChange(app) }
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    serviceScope.launch { handleNetworkPolicyChange(app) }
+                }
+
+                override fun onLost(network: Network) {
+                    serviceScope.launch { handleNetworkPolicyChange(app) }
                 }
             }
             networkCallback = cb
@@ -76,12 +88,20 @@ class ClientWakeService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = ClientApp.from(this)
+        val cfg = app.configStore.current()
         when (intent?.action) {
             ACTION_STOP -> {
-                app.callController.stopSignaling()
+                transientStopJob?.cancel()
+                if (!app.callController.isUiForeground) {
+                    app.callController.stopSignaling()
+                }
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_REEVALUATE -> {
+                handleNetworkPolicyChange(app)
+                return START_STICKY
             }
             ACTION_ANSWER_CALL -> {
                 app.callController.answerActiveCall()
@@ -93,24 +113,51 @@ class ClientWakeService : Service() {
             }
             ACTION_FCM_WAKE -> {
                 transientStopJob?.cancel()
+                transientWakeUntilMs = System.currentTimeMillis() + 45_000L
                 app.callController.forceReconnect()
-                if (!app.configStore.current().wsBackgroundEnabled) {
+                if (!shouldKeepBackgroundWs(this, cfg)) {
                     scheduleTransientIdleStop(app, delayMs = 45_000L)
                 }
                 return START_STICKY
             }
             ACTION_FCM_SMS_WAKE -> {
                 transientStopJob?.cancel()
+                transientWakeUntilMs = System.currentTimeMillis() + 20_000L
                 app.callController.forceReconnect()
-                if (!app.configStore.current().wsBackgroundEnabled) {
+                if (!shouldKeepBackgroundWs(this, cfg)) {
                     scheduleTransientIdleStop(app, delayMs = 20_000L)
+                }
+                return START_STICKY
+            }
+            ACTION_ENSURE_FOR_CALL -> {
+                transientStopJob?.cancel()
+                transientWakeUntilMs = System.currentTimeMillis() + 45_000L
+                if (cfg.isPaired) {
+                    app.callController.ensureSignalingStarted()
+                }
+                if (!shouldKeepBackgroundWs(this, cfg) && !inCallMode && app.callController.activeCall.value == null) {
+                    scheduleTransientIdleStop(app, delayMs = 45_000L)
                 }
                 return START_STICKY
             }
             else -> {
                 transientStopJob?.cancel()
-                if (app.configStore.current().isPaired) {
+                if (!cfg.isPaired) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                if (shouldKeepBackgroundWs(this, cfg)) {
                     app.callController.ensureSignalingStarted()
+                } else if (inCallMode || app.callController.activeCall.value != null) {
+                    app.callController.ensureSignalingStarted()
+                } else {
+                    if (!app.callController.isUiForeground) {
+                        app.callController.stopSignaling()
+                    }
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
                 }
             }
         }
@@ -118,6 +165,7 @@ class ClientWakeService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
         val app = ClientApp.from(this)
         app.callController.onActiveCallChanged = null
         networkCallback?.let { cb -> runCatching { connectivityManager?.unregisterNetworkCallback(cb) } }
@@ -127,12 +175,49 @@ class ClientWakeService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun handleNetworkPolicyChange(app: ClientApp) {
+        val cfg = app.configStore.current()
+        val keepBg = shouldKeepBackgroundWs(this, cfg)
+        if (keepBg) {
+            transientStopJob?.cancel()
+            app.callController.forceReconnect()
+            if (!inCallMode) {
+                updateNotification(statusTextFor(app.callController.connectionState.value, cfg))
+            }
+            return
+        }
+
+        if (inCallMode || app.callController.activeCall.value != null) {
+            app.callController.forceReconnect()
+            return
+        }
+
+        val remainingWake = transientWakeUntilMs - System.currentTimeMillis()
+        if (remainingWake > 0L) {
+            app.callController.forceReconnect()
+            scheduleTransientIdleStop(app, delayMs = remainingWake)
+            return
+        }
+
+        // Left Wi-Fi while Wi-Fi-only background WS is enabled: stop persistent FGS to save 4G battery.
+        // If UI is open in foreground, keep in-process WS connected until the user leaves the app.
+        app.callController.logDiag("Pausing background WS (non-Wi-Fi; FCM wake active)")
+        if (!app.callController.isUiForeground) {
+            app.callController.stopSignaling()
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
     private fun scheduleTransientIdleStop(app: ClientApp, delayMs: Long = 45_000L) {
         transientStopJob?.cancel()
         transientStopJob = serviceScope.launch {
             delay(delayMs)
-            if (app.callController.activeCall.value == null && !app.configStore.current().wsBackgroundEnabled) {
-                app.callController.stopSignaling()
+            val cfg = app.configStore.current()
+            if (app.callController.activeCall.value == null && !shouldKeepBackgroundWs(this@ClientWakeService, cfg)) {
+                if (!app.callController.isUiForeground) {
+                    app.callController.stopSignaling()
+                }
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -197,8 +282,14 @@ class ClientWakeService : Service() {
         }
     }
 
-    private fun statusTextFor(st: ConnectionState): String = when (st) {
-        ConnectionState.CONNECTED -> "Connected — ready for calls"
+    private fun statusTextFor(st: ConnectionState, cfg: ClientConfig): String = when (st) {
+        ConnectionState.CONNECTED -> {
+            if (cfg.wsBackgroundWifiOnly) {
+                "Connected (Wi-Fi) — ready for calls & SMS"
+            } else {
+                "Connected — ready for calls & SMS"
+            }
+        }
         ConnectionState.CONNECTING -> "Connecting to VPS..."
         ConnectionState.DISCONNECTED -> "Disconnected"
         ConnectionState.AUTH_FAILED -> "Auth failed — re-pair"
@@ -210,6 +301,8 @@ class ClientWakeService : Service() {
         private const val NOTIF_ID = 2000
         const val ACTION_START = "dev.voltewebrtc.client.ACTION_START"
         const val ACTION_STOP = "dev.voltewebrtc.client.ACTION_STOP"
+        const val ACTION_REEVALUATE = "dev.voltewebrtc.client.ACTION_REEVALUATE"
+        const val ACTION_ENSURE_FOR_CALL = "dev.voltewebrtc.client.ACTION_ENSURE_FOR_CALL"
         const val ACTION_FCM_WAKE = "dev.voltewebrtc.client.ACTION_FCM_WAKE"
         const val ACTION_FCM_SMS_WAKE = "dev.voltewebrtc.client.ACTION_FCM_SMS_WAKE"
         const val ACTION_ANSWER_CALL = "dev.voltewebrtc.client.ACTION_ANSWER_CALL"
@@ -217,19 +310,54 @@ class ClientWakeService : Service() {
         const val EXTRA_CALL_ID = "call_id"
         const val EXTRA_EVENT_ID = "event_id"
 
-        fun start(context: Context) {
-            ContextCompat.startForegroundService(
-                context,
-                Intent(context, ClientWakeService::class.java).setAction(ACTION_START),
-            )
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        fun isWifiActive(context: Context): Boolean {
+            val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return false
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        }
+
+        fun shouldKeepBackgroundWs(context: Context, cfg: ClientConfig): Boolean {
+            if (!cfg.isPaired || !cfg.wsBackgroundEnabled) return false
+            if (!cfg.wsBackgroundWifiOnly) return true
+            return isWifiActive(context)
+        }
+
+        fun start(context: Context): Boolean {
+            return runCatching {
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, ClientWakeService::class.java).setAction(ACTION_START),
+                )
+                true
+            }.getOrDefault(false)
         }
 
         fun ensureRunningForCall(context: Context) {
-            start(context)
+            runCatching {
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, ClientWakeService::class.java).setAction(ACTION_ENSURE_FOR_CALL),
+                )
+            }
+        }
+
+        fun reevaluateIfRunning(context: Context) {
+            if (!isRunning) return
+            runCatching {
+                context.startService(Intent(context, ClientWakeService::class.java).setAction(ACTION_REEVALUATE))
+            }
         }
 
         fun stop(context: Context) {
-            context.startService(Intent(context, ClientWakeService::class.java).setAction(ACTION_STOP))
+            if (!isRunning) return
+            runCatching {
+                context.startService(Intent(context, ClientWakeService::class.java).setAction(ACTION_STOP))
+            }
         }
 
         fun wakeForIncomingCall(context: Context, callId: String) {

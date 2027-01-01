@@ -25,6 +25,7 @@ import dev.voltewebrtc.client.data.ClientConfigStore
 import dev.voltewebrtc.client.data.LocalContactResolver
 import dev.voltewebrtc.client.data.SmsStore
 import dev.voltewebrtc.client.service.ClientWakeService
+import dev.voltewebrtc.client.service.FcmRegistrar
 import dev.voltewebrtc.client.sms.SmsNotificationHelper
 import dev.voltewebrtc.client.telecom.AudioRouteOption
 import dev.voltewebrtc.client.telecom.BridgeCallConnection
@@ -59,6 +60,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -95,6 +97,14 @@ data class ClientCallUiState(
     val recordingStartedAtMs: Long? = null,
 )
 
+data class SmsSyncUiState(
+    val syncing: Boolean = false,
+    val receivedBatches: Int = 0,
+    val totalBatches: Int = 0,
+    val importedCount: Int = 0,
+    val statusText: String = "",
+)
+
 class ClientCallController(
     private val appContext: Context,
     private val configStore: ClientConfigStore,
@@ -120,11 +130,22 @@ class ClientCallController(
     private val _diagnostics = MutableStateFlow<List<String>>(emptyList())
     val diagnostics: StateFlow<List<String>> = _diagnostics.asStateFlow()
 
+    private val _smsSyncState = MutableStateFlow(SmsSyncUiState())
+    val smsSyncState: StateFlow<SmsSyncUiState> = _smsSyncState.asStateFlow()
+
     @Volatile
     var onActiveCallChanged: ((Boolean) -> Unit)? = null
 
     @Volatile
     var activeSmsThreadKey: String? = null
+
+    @Volatile
+    var isUiForeground: Boolean = false
+        private set
+
+    private var foregroundIdleDisconnectJob: Job? = null
+    private var activeSmsSyncId: String? = null
+    private var smsSyncTimeoutJob: Job? = null
 
     private var signalingClient: SignalingClient? = null
     private val collectorJobs = mutableListOf<Job>()
@@ -215,6 +236,11 @@ class ClientCallController(
             client.connectionState.collect { st ->
                 _connectionState.value = st
                 logDiag("Signaling -> $st")
+                if (st == ConnectionState.CONNECTED) {
+                    scope.launch {
+                        FcmRegistrar.autoSyncIfEnabled(appContext, configStore, apiClient)
+                    }
+                }
             }
         }
         collectorJobs += scope.launch {
@@ -245,6 +271,92 @@ class ClientCallController(
             startSignaling()
         } else {
             signalingClient?.forceReconnect()
+        }
+    }
+
+    fun setUiForeground(foreground: Boolean) {
+        isUiForeground = foreground
+        val cfg = configStore.current()
+        if (!cfg.isPaired) return
+        if (foreground) {
+            foregroundIdleDisconnectJob?.cancel()
+            foregroundIdleDisconnectJob = null
+            if (ClientWakeService.shouldKeepBackgroundWs(appContext, cfg)) {
+                if (!ClientWakeService.start(appContext)) {
+                    ensureSignalingStarted()
+                }
+            } else {
+                // On 4G with Wi-Fi-only background WS, still connect WS while the user has the app open.
+                ensureSignalingStarted()
+            }
+        } else {
+            onBackgroundPolicyChanged()
+        }
+    }
+
+    fun onBackgroundPolicyChanged() {
+        val cfg = configStore.current()
+        if (!cfg.isPaired) return
+        if (ClientWakeService.shouldKeepBackgroundWs(appContext, cfg)) {
+            foregroundIdleDisconnectJob?.cancel()
+            foregroundIdleDisconnectJob = null
+            return
+        }
+        if (isUiForeground || currentCall != null || ClientWakeService.isRunning) {
+            return
+        }
+        foregroundIdleDisconnectJob?.cancel()
+        foregroundIdleDisconnectJob = scope.launch {
+            delay(15_000L)
+            val latestCfg = configStore.current()
+            if (!isUiForeground &&
+                currentCall == null &&
+                !ClientWakeService.isRunning &&
+                !ClientWakeService.shouldKeepBackgroundWs(appContext, latestCfg)
+            ) {
+                logDiag("Closing foreground WS after leaving app (non-Wi-Fi; FCM wake active)")
+                stopSignaling()
+            }
+        }
+    }
+
+    fun requestSmsHistorySync(limit: Int = 300) {
+        if (_smsSyncState.value.syncing) return
+        ensureSignalingStarted()
+        val syncId = UUID.randomUUID().toString()
+        activeSmsSyncId = syncId
+        _smsSyncState.value = SmsSyncUiState(
+            syncing = true,
+            statusText = "Requesting SMS history from A51...",
+        )
+        smsSyncTimeoutJob?.cancel()
+        smsSyncTimeoutJob = scope.launch {
+            delay(25_000L)
+            if (activeSmsSyncId == syncId && _smsSyncState.value.syncing) {
+                activeSmsSyncId = null
+                _smsSyncState.value = _smsSyncState.value.copy(
+                    syncing = false,
+                    statusText = "SMS sync timed out — check A51 connection",
+                )
+            }
+        }
+        scope.launch {
+            val sent = signalingClient?.sendEncrypted(
+                event = SignalEvents.SMS_SYNC_REQUEST,
+                callId = syncId,
+                payload = CallPayload.SmsSyncRequest(syncId = syncId, limit = limit),
+            ) ?: false
+            if (!sent) {
+                smsSyncTimeoutJob?.cancel()
+                activeSmsSyncId = null
+                _smsSyncState.value = SmsSyncUiState(
+                    syncing = false,
+                    statusText = "Not connected to VPS",
+                )
+                logDiag("Failed sending SMS history sync request (WS disconnected)")
+            } else {
+                logDiag("Requested up to $limit historical SMS from Galaxy A51")
+            }
         }
     }
 
@@ -542,6 +654,7 @@ class ClientCallController(
             }
             is CallPayload.SmsReceived -> handleIncomingSms(payload)
             is CallPayload.SmsSendResult -> handleSmsSendResult(payload)
+            is CallPayload.SmsSyncBatch -> handleSmsSyncBatch(payload)
             else -> Unit
         }
     }
@@ -570,6 +683,39 @@ class ClientCallController(
             errorMessage = res.errorMessage,
         )
         logDiag("SMS status -> ${res.status}")
+    }
+
+    private fun handleSmsSyncBatch(batch: CallPayload.SmsSyncBatch) {
+        val added = smsStore.mergeSyncedMessages(batch.items)
+        val cur = _smsSyncState.value
+        val received = cur.receivedBatches + 1
+        val total = batch.totalBatches.coerceAtLeast(1)
+        val imported = cur.importedCount + added
+        val done = received >= total || batch.batchIndex + 1 >= total
+        if (done) {
+            smsSyncTimeoutJob?.cancel()
+            activeSmsSyncId = null
+            _smsSyncState.value = SmsSyncUiState(
+                syncing = false,
+                receivedBatches = total,
+                totalBatches = total,
+                importedCount = imported,
+                statusText = if (imported > 0) {
+                    "Synced $imported SMS from A51"
+                } else {
+                    "SMS history already up to date"
+                },
+            )
+            logDiag("SMS history sync complete (+$imported new messages)")
+        } else {
+            _smsSyncState.value = SmsSyncUiState(
+                syncing = true,
+                receivedBatches = received,
+                totalBatches = total,
+                importedCount = imported,
+                statusText = "Syncing SMS ($received/$total)...",
+            )
+        }
     }
 
     private suspend fun handleIncomingOffer(callId: String, offer: CallPayload.CallOffer) {
@@ -865,8 +1011,27 @@ class ClientCallController(
         managed.recordingStartedAtMs = null
         val result = runCatching { rec.stop() }.getOrNull()
         if (result != null && result.file.isFile && result.dataBytes > 0L) {
-            managed.savedRecordingPath = result.file.absolutePath
-            logDiag("Call recording saved (${result.durationMs / 1000}s)")
+            val wavFile = result.file
+            val wavPath = wavFile.absolutePath
+            managed.savedRecordingPath = wavPath
+            logDiag("Call recording captured (${result.durationMs / 1000}s) — compressing to M4A")
+            val callId = managed.callId
+            scope.launch(Dispatchers.IO) {
+                val compressed = recordingManager.compressWavToM4a(wavFile)
+                val finalPath = compressed.absolutePath
+                if (finalPath != wavPath) {
+                    callMutex.withLock {
+                        if (managed.savedRecordingPath == wavPath) {
+                            managed.savedRecordingPath = finalPath
+                        }
+                    }
+                    historyStore.updateRecordingPath(callId, wavPath, finalPath)
+                    val kb = compressed.length() / 1024L
+                    logDiag("Call recording saved as M4A (${kb} KB)")
+                } else {
+                    logDiag("Call recording kept as WAV (${wavFile.length() / 1024L} KB)")
+                }
+            }
         }
     }
 

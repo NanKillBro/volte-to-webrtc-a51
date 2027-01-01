@@ -36,6 +36,7 @@ import dev.voltewebrtc.core.webrtc.WebRtcSessionListener
 import dev.voltewebrtc.gateway.config.GatewayConfigStore
 import dev.voltewebrtc.gateway.root.RootAudioForwarder
 import dev.voltewebrtc.gateway.sms.GatewaySmsSender
+import dev.voltewebrtc.gateway.sms.SmsHistoryReader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -102,6 +103,7 @@ class GatewayBridgeController(
         },
         onDiag = { logDiag(it) },
     )
+    private val smsHistoryReader = SmsHistoryReader(appContext)
 
     private data class PendingOutgoing(
         val callId: String,
@@ -311,6 +313,7 @@ class GatewayBridgeController(
             is CallPayload.IceCandidate -> handleRemoteIce(ev.callId, payload)
             is CallPayload.CallControl -> handleRemoteControl(ev.callId, payload)
             is CallPayload.SmsSendRequest -> handleSmsSendRequest(payload)
+            is CallPayload.SmsSyncRequest -> handleSmsSyncRequest(payload)
             else -> Unit
         }
     }
@@ -385,6 +388,67 @@ class GatewayBridgeController(
             body = req.body,
             subId = req.subId,
         )
+    }
+
+    private fun handleSmsSyncRequest(req: CallPayload.SmsSyncRequest) {
+        scope.launch {
+            if (!smsHistoryReader.hasPermission()) {
+                logDiag("READ_SMS permission missing on A51 — sending empty sync")
+                signalingClient?.sendEncrypted(
+                    event = SignalEvents.SMS_SYNC_BATCH,
+                    callId = req.syncId,
+                    payload = CallPayload.SmsSyncBatch(
+                        syncId = req.syncId,
+                        batchIndex = 0,
+                        totalBatches = 1,
+                        items = emptyList(),
+                    ),
+                )
+                return@launch
+            }
+            val allItems = smsHistoryReader.readRecent(
+                limit = req.limit,
+                sinceTimestampMs = req.sinceTimestampMs,
+            )
+            // Chunk by item count and rough body character budget so each E2EE WS frame stays well under 128 KB.
+            val batches = mutableListOf<List<dev.voltewebrtc.core.protocol.SmsHistoryItem>>()
+            var current = mutableListOf<dev.voltewebrtc.core.protocol.SmsHistoryItem>()
+            var currentChars = 0
+            for (item in allItems) {
+                val itemChars = item.body.length + item.address.length + 64
+                if (current.isNotEmpty() && (current.size >= 20 || currentChars + itemChars > 18_000)) {
+                    batches.add(current)
+                    current = mutableListOf()
+                    currentChars = 0
+                }
+                current.add(item)
+                currentChars += itemChars
+            }
+            if (current.isNotEmpty() || batches.isEmpty()) {
+                batches.add(current)
+            }
+            val total = batches.size
+            for ((idx, batch) in batches.withIndex()) {
+                val ok = signalingClient?.sendEncrypted(
+                    event = SignalEvents.SMS_SYNC_BATCH,
+                    callId = req.syncId,
+                    payload = CallPayload.SmsSyncBatch(
+                        syncId = req.syncId,
+                        batchIndex = idx,
+                        totalBatches = total,
+                        items = batch,
+                    ),
+                ) ?: false
+                if (!ok) {
+                    logDiag("SMS history sync interrupted at batch ${idx + 1}/$total (WS disconnected)")
+                    return@launch
+                }
+                if (idx + 1 < total) {
+                    delay(40L)
+                }
+            }
+            logDiag("Synced ${allItems.size} historical SMS message(s) in $total batch(es)")
+        }
     }
 
     private fun sendSmsResult(

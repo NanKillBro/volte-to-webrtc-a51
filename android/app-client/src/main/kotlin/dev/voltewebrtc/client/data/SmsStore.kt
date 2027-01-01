@@ -4,6 +4,7 @@ import android.content.Context
 import dev.voltewebrtc.core.protocol.CallDirection
 import dev.voltewebrtc.core.protocol.ProtocolJson
 import dev.voltewebrtc.core.protocol.SmsDeliveryStatus
+import dev.voltewebrtc.core.protocol.SmsHistoryItem
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -147,6 +148,55 @@ class SmsStore(context: Context) {
                 _messages.value = updated
             }
         }
+    }
+
+    fun mergeSyncedMessages(items: List<SmsHistoryItem>): Int {
+        if (items.isEmpty()) return 0
+        var added = 0
+        synchronized(lock) {
+            val existing = _messages.value.toMutableList()
+            for (item in items) {
+                val cleanAddr = item.address.trim().ifBlank { "Unknown" }
+                val key = normalizeThreadKey(cleanAddr)
+                val syncSmsId = "gw_${item.gatewaySmsId}"
+                val duplicate = existing.any { cur ->
+                    cur.smsId == syncSmsId ||
+                        (
+                            cur.threadKey == key &&
+                                cur.direction == item.direction &&
+                                cur.body == item.body &&
+                                kotlin.math.abs(cur.timestampMs - item.timestampMs) <= 15_000L
+                            )
+                }
+                if (duplicate) continue
+                existing.add(
+                    SmsMessageRecord(
+                        smsId = syncSmsId,
+                        threadKey = key,
+                        address = cleanAddr,
+                        direction = item.direction,
+                        body = item.body,
+                        timestampMs = item.timestampMs,
+                        status = if (item.direction == CallDirection.OUTGOING) {
+                            SmsDeliveryStatus.SENT
+                        } else {
+                            SmsDeliveryStatus.RECEIVED
+                        },
+                        unread = false,
+                        subId = item.subId,
+                    ),
+                )
+                added++
+            }
+            if (added > 0) {
+                val updated = existing
+                    .sortedBy { it.timestampMs }
+                    .takeLast(MAX_MESSAGES)
+                saveLocked(updated)
+                _messages.value = updated
+            }
+        }
+        return added
     }
 
     fun deleteThread(threadKey: String) {
