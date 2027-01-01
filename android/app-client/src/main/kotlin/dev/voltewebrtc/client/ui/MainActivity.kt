@@ -523,7 +523,11 @@ private fun DialerTab(
         FloatingActionButton(
             onClick = {
                 if (number.isNotBlank()) {
-                    onDial(number)
+                    val toDial = number
+                    if (isUssd || isReady) {
+                        number = ""
+                    }
+                    onDial(toDial)
                 }
             },
             shape = CircleShape,
