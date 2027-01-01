@@ -140,7 +140,27 @@ sealed class CallPayload {
         val items: List<SmsHistoryItem>,
     ) : CallPayload()
 
-    /** Forward-compatible extension hook for future v2 features (USSD, multi-SIM). */
+    @Serializable
+    @SerialName("ussd_request")
+    data class UssdRequest(
+        val requestId: String,
+        val code: String,
+        val simSlot: Int = 0,
+        val subId: Int = -1,
+    ) : CallPayload()
+
+    @Serializable
+    @SerialName("ussd_response")
+    data class UssdResponse(
+        val requestId: String,
+        val code: String,
+        val success: Boolean,
+        val message: String? = null,
+        val failureCode: Int? = null,
+        val respondedAtMs: Long,
+    ) : CallPayload()
+
+    /** Forward-compatible extension hook for future features (multi-SIM, etc.). */
     @Serializable
     @SerialName("extension")
     data class Extension(

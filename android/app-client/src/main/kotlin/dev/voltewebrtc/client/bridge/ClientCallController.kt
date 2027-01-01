@@ -42,6 +42,7 @@ import dev.voltewebrtc.core.protocol.DeviceRole
 import dev.voltewebrtc.core.protocol.PresencePayload
 import dev.voltewebrtc.core.protocol.SignalEvents
 import dev.voltewebrtc.core.protocol.SmsDeliveryStatus
+import dev.voltewebrtc.core.protocol.UssdCodeHelper
 import dev.voltewebrtc.core.signaling.ApiClient
 import dev.voltewebrtc.core.signaling.ConnectionState
 import dev.voltewebrtc.core.signaling.DecryptedSignalEvent
@@ -105,6 +106,15 @@ data class SmsSyncUiState(
     val statusText: String = "",
 )
 
+data class UssdUiState(
+    val requestId: String,
+    val code: String,
+    val loading: Boolean,
+    val success: Boolean? = null,
+    val message: String? = null,
+    val failureCode: Int? = null,
+)
+
 class ClientCallController(
     private val appContext: Context,
     private val configStore: ClientConfigStore,
@@ -133,6 +143,9 @@ class ClientCallController(
     private val _smsSyncState = MutableStateFlow(SmsSyncUiState())
     val smsSyncState: StateFlow<SmsSyncUiState> = _smsSyncState.asStateFlow()
 
+    private val _ussdState = MutableStateFlow<UssdUiState?>(null)
+    val ussdState: StateFlow<UssdUiState?> = _ussdState.asStateFlow()
+
     @Volatile
     var onActiveCallChanged: ((Boolean) -> Unit)? = null
 
@@ -146,6 +159,8 @@ class ClientCallController(
     private var foregroundIdleDisconnectJob: Job? = null
     private var activeSmsSyncId: String? = null
     private var smsSyncTimeoutJob: Job? = null
+    private var activeUssdRequestId: String? = null
+    private var ussdTimeoutJob: Job? = null
 
     private var signalingClient: SignalingClient? = null
     private val collectorJobs = mutableListOf<Job>()
@@ -360,9 +375,75 @@ class ClientCallController(
         }
     }
 
+    fun clearUssdState() {
+        ussdTimeoutJob?.cancel()
+        ussdTimeoutJob = null
+        activeUssdRequestId = null
+        _ussdState.value = null
+    }
+
+    fun sendUssdRequest(rawCode: String) {
+        val code = rawCode.trim()
+        if (!UssdCodeHelper.isUssdCode(code)) return
+        ensureSignalingStarted()
+
+        val requestId = UUID.randomUUID().toString()
+        activeUssdRequestId = requestId
+        _ussdState.value = UssdUiState(
+            requestId = requestId,
+            code = code,
+            loading = true,
+        )
+
+        ussdTimeoutJob?.cancel()
+        ussdTimeoutJob = scope.launch {
+            delay(35_000L)
+            if (activeUssdRequestId == requestId && _ussdState.value?.loading == true) {
+                activeUssdRequestId = null
+                _ussdState.value = UssdUiState(
+                    requestId = requestId,
+                    code = code,
+                    loading = false,
+                    success = false,
+                    message = "USSD request timed out — check Galaxy A51 connection",
+                )
+            }
+        }
+
+        scope.launch {
+            val sent = signalingClient?.sendEncrypted(
+                event = SignalEvents.USSD_REQUEST,
+                callId = requestId,
+                payload = CallPayload.UssdRequest(
+                    requestId = requestId,
+                    code = code,
+                ),
+            ) ?: false
+            if (!sent) {
+                ussdTimeoutJob?.cancel()
+                activeUssdRequestId = null
+                _ussdState.value = UssdUiState(
+                    requestId = requestId,
+                    code = code,
+                    loading = false,
+                    success = false,
+                    message = "Not connected to VPS — wait for A51 Online and try again",
+                )
+                logDiag("Failed sending USSD request (WS disconnected)")
+            } else {
+                logDiag("Sent E2EE USSD request to Galaxy A51")
+            }
+        }
+    }
+
     fun placeOutgoingCall(rawNumber: String) {
         val number = rawNumber.trim()
         if (number.isEmpty()) return
+
+        if (UssdCodeHelper.isUssdCode(number)) {
+            sendUssdRequest(number)
+            return
+        }
 
         ClientWakeService.ensureRunningForCall(appContext)
         ensureSignalingStarted()
@@ -655,8 +736,28 @@ class ClientCallController(
             is CallPayload.SmsReceived -> handleIncomingSms(payload)
             is CallPayload.SmsSendResult -> handleSmsSendResult(payload)
             is CallPayload.SmsSyncBatch -> handleSmsSyncBatch(payload)
+            is CallPayload.UssdResponse -> handleUssdResponse(payload)
             else -> Unit
         }
+    }
+
+    private fun handleUssdResponse(res: CallPayload.UssdResponse) {
+        if (activeUssdRequestId != null && activeUssdRequestId != res.requestId) {
+            return
+        }
+        ussdTimeoutJob?.cancel()
+        ussdTimeoutJob = null
+        activeUssdRequestId = null
+        _ussdState.value = UssdUiState(
+            requestId = res.requestId,
+            code = res.code,
+            loading = false,
+            success = res.success,
+            message = res.message?.takeIf { it.isNotBlank() }
+                ?: if (res.success) "(Empty carrier response)" else "USSD request failed",
+            failureCode = res.failureCode,
+        )
+        logDiag("Received E2EE USSD response (success=${res.success})")
     }
 
     private fun handleIncomingSms(sms: CallPayload.SmsReceived) {

@@ -21,6 +21,7 @@ import dev.voltewebrtc.core.protocol.DeviceRole
 import dev.voltewebrtc.core.protocol.PresencePayload
 import dev.voltewebrtc.core.protocol.SignalEvents
 import dev.voltewebrtc.core.protocol.SmsDeliveryStatus
+import dev.voltewebrtc.core.protocol.UssdCodeHelper
 import dev.voltewebrtc.core.signaling.ApiClient
 import dev.voltewebrtc.core.signaling.ConnectionState
 import dev.voltewebrtc.core.signaling.DecryptedSignalEvent
@@ -37,6 +38,7 @@ import dev.voltewebrtc.gateway.config.GatewayConfigStore
 import dev.voltewebrtc.gateway.root.RootAudioForwarder
 import dev.voltewebrtc.gateway.sms.GatewaySmsSender
 import dev.voltewebrtc.gateway.sms.SmsHistoryReader
+import dev.voltewebrtc.gateway.telecom.GatewayUssdRunner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -104,6 +106,14 @@ class GatewayBridgeController(
         onDiag = { logDiag(it) },
     )
     private val smsHistoryReader = SmsHistoryReader(appContext)
+    private val ussdRunner = GatewayUssdRunner(
+        appContext = appContext,
+        scope = scope,
+        onResult = { requestId, code, success, message, failureCode ->
+            sendUssdResponse(requestId, code, success, message, failureCode)
+        },
+        onDiag = { logDiag(it) },
+    )
 
     private data class PendingOutgoing(
         val callId: String,
@@ -314,6 +324,7 @@ class GatewayBridgeController(
             is CallPayload.CallControl -> handleRemoteControl(ev.callId, payload)
             is CallPayload.SmsSendRequest -> handleSmsSendRequest(payload)
             is CallPayload.SmsSyncRequest -> handleSmsSyncRequest(payload)
+            is CallPayload.UssdRequest -> handleUssdRequest(payload)
             else -> Unit
         }
     }
@@ -473,9 +484,51 @@ class GatewayBridgeController(
         }
     }
 
+    private fun handleUssdRequest(req: CallPayload.UssdRequest) {
+        ussdRunner.execute(
+            requestId = req.requestId,
+            rawCode = req.code,
+            subId = req.subId,
+        )
+    }
+
+    private fun sendUssdResponse(
+        requestId: String,
+        code: String,
+        success: Boolean,
+        message: String?,
+        failureCode: Int?,
+    ) {
+        scope.launch {
+            signalingClient?.sendEncrypted(
+                event = SignalEvents.USSD_RESPONSE,
+                callId = requestId,
+                payload = CallPayload.UssdResponse(
+                    requestId = requestId,
+                    code = code,
+                    success = success,
+                    message = message,
+                    failureCode = failureCode,
+                    respondedAtMs = System.currentTimeMillis(),
+                ),
+            )
+        }
+    }
+
     private suspend fun handleDialRequest(callId: String, req: CallPayload.DialRequest) {
         val number = req.number.trim()
         if (number.isEmpty()) return
+
+        if (UssdCodeHelper.isUssdCode(number)) {
+            logDiag("Dial request contains USSD code; rejecting voice dial so audio routing stays clean")
+            ussdRunner.execute(requestId = callId, rawCode = number, subId = -1)
+            signalingClient?.sendEncrypted(
+                event = SignalEvents.CALL_END,
+                callId = callId,
+                payload = CallPayload.CallControl(action = ControlAction.HANGUP, reason = "ussd_redirected"),
+            )
+            return
+        }
 
         stateMutex.withLock {
             if (currentCall != null && !currentCall!!.ended) {
