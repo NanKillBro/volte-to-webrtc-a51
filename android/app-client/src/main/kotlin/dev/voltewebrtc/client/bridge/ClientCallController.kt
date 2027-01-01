@@ -21,6 +21,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import dev.voltewebrtc.client.audio.CallRecordingManager
 import dev.voltewebrtc.client.data.CallHistoryStore
+import dev.voltewebrtc.client.data.ClientConfig
 import dev.voltewebrtc.client.data.ClientConfigStore
 import dev.voltewebrtc.client.data.LocalContactResolver
 import dev.voltewebrtc.client.data.SmsStore
@@ -573,6 +574,23 @@ class ClientCallController(
         }
     }
 
+    fun setUplinkGain(gain: Float) {
+        val clamped = gain.coerceIn(ClientConfig.MIN_UPLINK_GAIN, ClientConfig.MAX_UPLINK_GAIN)
+        configStore.update { it.copy(uplinkGain = clamped) }
+        scope.launch {
+            val activeId = callMutex.withLock { currentCall?.takeIf { !it.ended }?.callId } ?: return@launch
+            signalingClient?.sendEncrypted(
+                event = SignalEvents.CALL_CONTROL,
+                callId = activeId,
+                payload = CallPayload.CallControl(
+                    action = ControlAction.SET_UPLINK_GAIN,
+                    gain = clamped,
+                ),
+            )
+            logDiag("Synced live mic uplink gain ${(clamped * 100).toInt()}% to A51")
+        }
+    }
+
     fun toggleRecording() {
         scope.launch {
             callMutex.withLock {
@@ -832,7 +850,10 @@ class ClientCallController(
                         signalingClient?.sendEncrypted(
                             event = SignalEvents.CALL_ANSWER,
                             callId = callId,
-                            payload = CallPayload.CallAnswer(sdp = answerSdp),
+                            payload = CallPayload.CallAnswer(
+                                sdp = answerSdp,
+                                uplinkGain = configStore.current().uplinkGain,
+                            ),
                         )
                     }.onFailure {
                         logDiag("ICE restart answer failed: ${it.message}")
@@ -1031,7 +1052,10 @@ class ClientCallController(
         signalingClient?.sendEncrypted(
             event = SignalEvents.CALL_ANSWER,
             callId = managed.callId,
-            payload = CallPayload.CallAnswer(sdp = answerSdp),
+            payload = CallPayload.CallAnswer(
+                sdp = answerSdp,
+                uplinkGain = cfg.uplinkGain,
+            ),
         )
         return true
     }

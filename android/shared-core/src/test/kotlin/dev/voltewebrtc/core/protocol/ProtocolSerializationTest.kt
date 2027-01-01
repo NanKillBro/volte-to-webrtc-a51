@@ -36,10 +36,11 @@ class ProtocolSerializationTest {
     fun allCallPayloadVariantsRoundTrip() {
         val samples = listOf(
             CallPayload.CallOffer(sdp = "v=0", direction = CallDirection.INCOMING, remoteNumber = "900"),
-            CallPayload.CallAnswer(sdp = "v=0"),
+            CallPayload.CallAnswer(sdp = "v=0", uplinkGain = 0.25f),
             CallPayload.IceCandidate(sdpMid = "0", sdpMLineIndex = 0, sdp = "candidate:1 1 UDP 2122252543 1.2.3.4 5000 typ host"),
             CallPayload.DialRequest(number = "900", simSlot = 1),
             CallPayload.CallControl(action = ControlAction.DTMF_START, dtmfDigit = "1"),
+            CallPayload.CallControl(action = ControlAction.SET_UPLINK_GAIN, gain = 0.25f),
             CallPayload.MissedCall(remoteNumber = "+84900000000", startedAtMs = 1_750_000_000_000L),
             CallPayload.HistorySync(
                 entries = listOf(

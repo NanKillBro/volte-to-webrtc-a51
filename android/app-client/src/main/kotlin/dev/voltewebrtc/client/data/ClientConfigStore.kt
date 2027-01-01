@@ -24,6 +24,7 @@ data class ClientConfig(
     val gatewayDeviceId: String = "",
     val relayOnly: Boolean = false,
     val mediaAudioMode: Boolean = false,
+    val uplinkGain: Float = DEFAULT_UPLINK_GAIN,
     val autoRecordCalls: Boolean = false,
     val wsBackgroundEnabled: Boolean = true,
     val wsBackgroundWifiOnly: Boolean = true,
@@ -37,6 +38,12 @@ data class ClientConfig(
     fun e2eeFingerprint(): String {
         if (e2eeKeyB64.isBlank()) return ""
         return runCatching { E2eeCipher.keyFingerprint(E2eeCipher.decodeKey(e2eeKeyB64)) }.getOrDefault("")
+    }
+
+    companion object {
+        const val MIN_UPLINK_GAIN = 0.05f
+        const val MAX_UPLINK_GAIN = 1.0f
+        const val DEFAULT_UPLINK_GAIN = 0.25f
     }
 }
 
@@ -78,6 +85,8 @@ class ClientConfigStore(context: Context) {
             gatewayDeviceId = prefs.getString(KEY_GATEWAY_ID, "") ?: "",
             relayOnly = prefs.getBoolean(KEY_RELAY_ONLY, false),
             mediaAudioMode = prefs.getBoolean(KEY_MEDIA_AUDIO, false),
+            uplinkGain = prefs.getFloat(KEY_UPLINK_GAIN, ClientConfig.DEFAULT_UPLINK_GAIN)
+                .coerceIn(ClientConfig.MIN_UPLINK_GAIN, ClientConfig.MAX_UPLINK_GAIN),
             autoRecordCalls = prefs.getBoolean(KEY_AUTO_RECORD_CALLS, false),
             wsBackgroundEnabled = prefs.getBoolean(KEY_WS_BG, true),
             wsBackgroundWifiOnly = prefs.getBoolean(KEY_WS_BG_WIFI_ONLY, true),
@@ -99,6 +108,10 @@ class ClientConfigStore(context: Context) {
             .putString(KEY_GATEWAY_ID, cfg.gatewayDeviceId.trim())
             .putBoolean(KEY_RELAY_ONLY, cfg.relayOnly)
             .putBoolean(KEY_MEDIA_AUDIO, cfg.mediaAudioMode)
+            .putFloat(
+                KEY_UPLINK_GAIN,
+                cfg.uplinkGain.coerceIn(ClientConfig.MIN_UPLINK_GAIN, ClientConfig.MAX_UPLINK_GAIN),
+            )
             .putBoolean(KEY_AUTO_RECORD_CALLS, cfg.autoRecordCalls)
             .putBoolean(KEY_WS_BG, cfg.wsBackgroundEnabled)
             .putBoolean(KEY_WS_BG_WIFI_ONLY, cfg.wsBackgroundWifiOnly)
@@ -117,6 +130,7 @@ class ClientConfigStore(context: Context) {
         private const val KEY_GATEWAY_ID = "gateway_id"
         private const val KEY_RELAY_ONLY = "relay_only"
         private const val KEY_MEDIA_AUDIO = "media_audio_mode"
+        private const val KEY_UPLINK_GAIN = "uplink_gain"
         private const val KEY_AUTO_RECORD_CALLS = "auto_record_calls"
         private const val KEY_WS_BG = "ws_bg_enabled"
         private const val KEY_WS_BG_WIFI_ONLY = "ws_bg_wifi_only"

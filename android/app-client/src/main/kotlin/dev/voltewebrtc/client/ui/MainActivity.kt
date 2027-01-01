@@ -68,6 +68,7 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -95,6 +96,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import dev.voltewebrtc.client.ClientApp
+import dev.voltewebrtc.client.data.ClientConfig
 import dev.voltewebrtc.client.data.LocalContact
 import dev.voltewebrtc.client.data.SmsStore
 import dev.voltewebrtc.client.service.ClientWakeService
@@ -110,6 +112,8 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.log10
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private val deepLinkSmsThread = MutableStateFlow<Pair<String, String>?>(null)
@@ -861,6 +865,23 @@ private fun SettingsTab(app: ClientApp) {
                         onCheckedChange = { checked ->
                             app.configStore.update { it.copy(mediaAudioMode = checked) }
                         },
+                    )
+                }
+                var uplinkGainSlider by remember(config.uplinkGain) { mutableStateOf(config.uplinkGain) }
+                val gainPct = (uplinkGainSlider * 100f).roundToInt()
+                val gainDb = (20.0 * log10(uplinkGainSlider.toDouble())).roundToInt()
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text("Mic Uplink Gain (A51 Modem TX): $gainPct% (${gainDb} dB)")
+                    Text(
+                        "Controls your voice loudness fed into Galaxy A51's cellular modem. Default 25% (-12 dB) avoids clipping; adjusts live mid-call.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Slider(
+                        value = uplinkGainSlider,
+                        onValueChange = { uplinkGainSlider = it },
+                        onValueChangeFinished = { app.callController.setUplinkGain(uplinkGainSlider) },
+                        valueRange = ClientConfig.MIN_UPLINK_GAIN..ClientConfig.MAX_UPLINK_GAIN,
+                        steps = 18,
                     )
                 }
                 Row(

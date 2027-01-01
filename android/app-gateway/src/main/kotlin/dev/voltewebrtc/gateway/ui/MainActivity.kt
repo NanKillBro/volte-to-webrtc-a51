@@ -32,7 +32,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
+import kotlin.math.log10
+import kotlin.math.roundToInt
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
@@ -56,6 +59,7 @@ import androidx.core.content.ContextCompat
 import dev.voltewebrtc.core.protocol.PairingQrPayload
 import dev.voltewebrtc.core.protocol.ProtocolJson
 import dev.voltewebrtc.gateway.GatewayApp
+import dev.voltewebrtc.gateway.config.GatewayConfig
 import dev.voltewebrtc.gateway.service.GatewayForegroundService
 import kotlinx.coroutines.launch
 
@@ -268,6 +272,23 @@ private fun GatewayScreen(app: GatewayApp) {
                             onCheckedChange = { checked ->
                                 app.configStore.update { it.copy(relayOnly = checked) }
                             },
+                        )
+                    }
+                    var uplinkGainSlider by remember(config.uplinkGain) { mutableStateOf(config.uplinkGain) }
+                    val gainPct = (uplinkGainSlider * 100f).roundToInt()
+                    val gainDb = (20.0 * log10(uplinkGainSlider.toDouble())).roundToInt()
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text("Uplink TX Gain (Modem): $gainPct% (${gainDb} dB)")
+                        Text(
+                            "Attenuates remote client mic before ABOX Modem TX to prevent clipping (default 25%).",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Slider(
+                            value = uplinkGainSlider,
+                            onValueChange = { uplinkGainSlider = it },
+                            onValueChangeFinished = { app.bridge.setUplinkGain(uplinkGainSlider) },
+                            valueRange = GatewayConfig.MIN_UPLINK_GAIN..GatewayConfig.MAX_UPLINK_GAIN,
+                            steps = 18,
                         )
                     }
                 }

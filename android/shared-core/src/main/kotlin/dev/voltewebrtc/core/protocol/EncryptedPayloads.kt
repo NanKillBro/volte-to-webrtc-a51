@@ -16,6 +16,7 @@ object ControlAction {
     const val DTMF_STOP = "dtmf_stop"
     const val STATE_UPDATE = "state_update"
     const val ICE_RESTART_REQUEST = "ice_restart_request"
+    const val SET_UPLINK_GAIN = "set_uplink_gain"
 }
 
 object SmsDeliveryStatus {
@@ -52,6 +53,7 @@ sealed class CallPayload {
     @SerialName("call_answer")
     data class CallAnswer(
         val sdp: String,
+        val uplinkGain: Float? = null,
     ) : CallPayload()
 
     @Serializable
@@ -76,6 +78,7 @@ sealed class CallPayload {
         val state: String? = null,
         val reason: String? = null,
         val dtmfDigit: String? = null,
+        val gain: Float? = null,
     ) : CallPayload()
 
     @Serializable

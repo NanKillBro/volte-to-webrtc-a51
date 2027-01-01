@@ -22,5 +22,6 @@ class GatewayConfigTest {
         )
         assertTrue(configured.isConfigured)
         assertEquals(16, configured.e2eeFingerprint().length)
+        assertEquals(GatewayConfig.DEFAULT_UPLINK_GAIN, configured.uplinkGain)
     }
 }

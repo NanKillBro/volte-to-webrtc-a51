@@ -44,6 +44,8 @@ class WebRtcPeerSession(
     private val remoteSinkLock = Any()
     private var attachedRemoteAudioTrack: AudioTrack? = null
     private var attachedRemoteAudioSink: AudioTrackSink? = null
+    @Volatile
+    private var currentRemotePlaybackGain: Double = config.remotePlaybackGain.coerceIn(MIN_REMOTE_GAIN, MAX_REMOTE_GAIN)
 
     private val audioDeviceModule: AudioDeviceModule
     private val factory: PeerConnectionFactory
@@ -87,11 +89,11 @@ class WebRtcPeerSession(
         override fun onDataChannel(dataChannel: DataChannel) = Unit
         override fun onRenegotiationNeeded() = Unit
         override fun onAddTrack(receiver: RtpReceiver, mediaStreams: Array<out MediaStream>) {
-            attachRemoteAudioTapIfNeeded(receiver.track())
+            handleRemoteAudioTrack(receiver.track())
         }
 
         override fun onTrack(transceiver: RtpTransceiver) {
-            attachRemoteAudioTapIfNeeded(transceiver.receiver.track())
+            handleRemoteAudioTrack(transceiver.receiver.track())
         }
     }
 
@@ -184,6 +186,15 @@ class WebRtcPeerSession(
         audioDeviceModule.setSpeakerMute(muted)
     }
 
+    fun setRemotePlaybackGain(gain: Double) {
+        val clamped = gain.coerceIn(MIN_REMOTE_GAIN, MAX_REMOTE_GAIN)
+        currentRemotePlaybackGain = clamped
+        if (disposed.get()) return
+        synchronized(remoteSinkLock) {
+            attachedRemoteAudioTrack?.let { runCatching { it.setVolume(clamped) } }
+        }
+    }
+
     fun dispose() {
         if (!disposed.compareAndSet(false, true)) return
         watchdog.stop()
@@ -200,17 +211,21 @@ class WebRtcPeerSession(
         runCatching { audioDeviceModule.release() }
     }
 
-    private fun attachRemoteAudioTapIfNeeded(track: org.webrtc.MediaStreamTrack?) {
-        val tap = config.audioTap ?: return
+    private fun handleRemoteAudioTrack(track: org.webrtc.MediaStreamTrack?) {
         val audioTrack = track as? AudioTrack ?: return
         if (disposed.get()) return
         synchronized(remoteSinkLock) {
+            runCatching { audioTrack.setVolume(currentRemotePlaybackGain) }
             if (attachedRemoteAudioTrack?.id() == audioTrack.id()) return
             attachedRemoteAudioTrack?.let { prev ->
                 attachedRemoteAudioSink?.let { prevSink ->
                     runCatching { prev.removeSink(prevSink) }
                 }
             }
+            attachedRemoteAudioTrack = audioTrack
+            attachedRemoteAudioSink = null
+
+            val tap = config.audioTap ?: return
             val sink = AudioTrackSink { audioData, bitsPerSample, sampleRate, numberOfChannels, numberOfFrames, _ ->
                 if (disposed.get() || bitsPerSample != 16 || sampleRate <= 0 || numberOfChannels <= 0 || numberOfFrames <= 0) {
                     return@AudioTrackSink
@@ -223,7 +238,6 @@ class WebRtcPeerSession(
                 tap.onRemotePcm(copy, sampleRate, numberOfChannels)
             }
             audioTrack.addSink(sink)
-            attachedRemoteAudioTrack = audioTrack
             attachedRemoteAudioSink = sink
         }
     }
@@ -242,6 +256,11 @@ class WebRtcPeerSession(
 
     private suspend fun setRemoteDescription(desc: SessionDescription) {
         awaitSetSdp { observer -> peerConnection.setRemoteDescription(observer, desc) }
+        if (!disposed.get()) {
+            for (receiver in peerConnection.receivers) {
+                handleRemoteAudioTrack(receiver.track())
+            }
+        }
         val toFlush = synchronized(iceLock) {
             remoteDescriptionSet = true
             val copy = pendingRemoteIce.toList()
@@ -296,6 +315,8 @@ class WebRtcPeerSession(
     companion object {
         private const val AUDIO_TRACK_ID = "volte-audio-0"
         private const val MEDIA_STREAM_ID = "volte-stream-0"
+        const val MIN_REMOTE_GAIN = 0.05
+        const val MAX_REMOTE_GAIN = 2.0
         private val webrtcInitialized = AtomicBoolean(false)
 
         fun ensureWebRtcInitialized(context: Context) {
@@ -319,13 +340,21 @@ class WebRtcPeerSession(
         }
 
         private fun buildAudioConstraints(profile: AudioProfile): MediaConstraints {
-            val enableSwDsp = if (profile == AudioProfile.GATEWAY_A51_RAW) "false" else "true"
+            val (aec, agc, ns, hpf) = when (profile) {
+                AudioProfile.GATEWAY_A51_RAW -> Quad("false", "false", "false", "false")
+                // VOICE_COMMUNICATION already applies vendor HW AGC/AEC/NS; disabling WebRTC SW AGC
+                // prevents overdriving A51's Modem CP TX input on speakerphone/handset calls.
+                AudioProfile.CLIENT_STANDARD -> Quad("true", "false", "true", "true")
+                AudioProfile.CLIENT_MEDIA -> Quad("true", "true", "true", "true")
+            }
             return MediaConstraints().apply {
-                mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", enableSwDsp))
-                mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", enableSwDsp))
-                mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", enableSwDsp))
-                mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", enableSwDsp))
+                mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", aec))
+                mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", agc))
+                mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", ns))
+                mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", hpf))
             }
         }
+
+        private data class Quad(val a: String, val b: String, val c: String, val d: String)
     }
 }

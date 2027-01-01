@@ -42,6 +42,7 @@ data class WebRtcSessionConfig(
     val audioProfile: AudioProfile = AudioProfile.CLIENT_STANDARD,
     val disconnectTimeoutMs: Long = WebRtcWatchdog.DEFAULT_DISCONNECT_TIMEOUT_MS,
     val iceRestartDelayMs: Long = WebRtcWatchdog.DEFAULT_ICE_RESTART_DELAY_MS,
+    val remotePlaybackGain: Double = 1.0,
     val audioTap: PcmAudioTap? = null,
     val customAudioDeviceModuleFactory: ((Context) -> AudioDeviceModule)? = null,
 )

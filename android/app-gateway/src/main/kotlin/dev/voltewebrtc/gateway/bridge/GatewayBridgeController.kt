@@ -34,6 +34,7 @@ import dev.voltewebrtc.core.webrtc.IceTransportMode
 import dev.voltewebrtc.core.webrtc.WebRtcPeerSession
 import dev.voltewebrtc.core.webrtc.WebRtcSessionConfig
 import dev.voltewebrtc.core.webrtc.WebRtcSessionListener
+import dev.voltewebrtc.gateway.config.GatewayConfig
 import dev.voltewebrtc.gateway.config.GatewayConfigStore
 import dev.voltewebrtc.gateway.root.RootAudioForwarder
 import dev.voltewebrtc.gateway.sms.GatewaySmsSender
@@ -209,6 +210,17 @@ class GatewayBridgeController(
 
     fun forceReconnect() {
         signalingClient?.forceReconnect()
+    }
+
+    fun setUplinkGain(gain: Float) {
+        val clamped = gain.coerceIn(GatewayConfig.MIN_UPLINK_GAIN, GatewayConfig.MAX_UPLINK_GAIN)
+        configStore.update { it.copy(uplinkGain = clamped) }
+        scope.launch {
+            stateMutex.withLock {
+                currentCall?.takeIf { !it.ended }?.webRtc?.setRemotePlaybackGain(clamped.toDouble())
+            }
+        }
+        logDiag("Uplink TX gain -> ${(clamped * 100).toInt()}%")
     }
 
     fun onTelecomCallAdded(call: Call) {
@@ -586,6 +598,12 @@ class GatewayBridgeController(
         stateMutex.withLock {
             val managed = currentCall ?: return
             if (managed.callId != callId || managed.ended) return
+            answer.uplinkGain?.let { requested ->
+                val clamped = requested.coerceIn(GatewayConfig.MIN_UPLINK_GAIN, GatewayConfig.MAX_UPLINK_GAIN)
+                configStore.update { it.copy(uplinkGain = clamped) }
+                managed.webRtc?.setRemotePlaybackGain(clamped.toDouble())
+                logDiag("Applied client uplink TX gain ${(clamped * 100).toInt()}%")
+            }
             runCatching {
                 managed.webRtc?.setRemoteAnswer(answer.sdp)
                 logDiag("Applied remote WebRTC SDP answer")
@@ -638,6 +656,14 @@ class GatewayBridgeController(
                 ControlAction.ICE_RESTART_REQUEST -> {
                     triggerIceRestartLocked(managed)
                 }
+                ControlAction.SET_UPLINK_GAIN -> {
+                    control.gain?.let { requested ->
+                        val clamped = requested.coerceIn(GatewayConfig.MIN_UPLINK_GAIN, GatewayConfig.MAX_UPLINK_GAIN)
+                        configStore.update { it.copy(uplinkGain = clamped) }
+                        managed.webRtc?.setRemotePlaybackGain(clamped.toDouble())
+                        logDiag("Live uplink TX gain -> ${(clamped * 100).toInt()}%")
+                    }
+                }
             }
         }
     }
@@ -668,6 +694,7 @@ class GatewayBridgeController(
                     iceServers = iceServers,
                     transportMode = transportMode,
                     audioProfile = AudioProfile.GATEWAY_A51_RAW,
+                    remotePlaybackGain = cfg.uplinkGain.toDouble(),
                 ),
                 scope = scope,
                 listener = object : WebRtcSessionListener {

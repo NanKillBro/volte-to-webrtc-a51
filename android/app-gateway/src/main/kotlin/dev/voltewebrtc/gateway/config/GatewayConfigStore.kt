@@ -13,7 +13,13 @@ data class GatewayConfig(
     val e2eeKeyB64: String = "",
     val relayOnly: Boolean = false,
     val autoStart: Boolean = true,
+    val uplinkGain: Float = DEFAULT_UPLINK_GAIN,
 ) {
+    companion object {
+        const val MIN_UPLINK_GAIN = 0.05f
+        const val MAX_UPLINK_GAIN = 1.0f
+        const val DEFAULT_UPLINK_GAIN = 0.25f
+    }
     val isConfigured: Boolean
         get() = wsUrl.isNotBlank() && bearerToken.isNotBlank() && e2eeKeyB64.isNotBlank()
 
@@ -62,6 +68,8 @@ class GatewayConfigStore(context: Context) {
         e2eeKeyB64 = prefs.getString(KEY_E2EE_KEY, "") ?: "",
         relayOnly = prefs.getBoolean(KEY_RELAY_ONLY, false),
         autoStart = prefs.getBoolean(KEY_AUTO_START, true),
+        uplinkGain = prefs.getFloat(KEY_UPLINK_GAIN, GatewayConfig.DEFAULT_UPLINK_GAIN)
+            .coerceIn(GatewayConfig.MIN_UPLINK_GAIN, GatewayConfig.MAX_UPLINK_GAIN),
     )
 
     private fun save(cfg: GatewayConfig) {
@@ -72,6 +80,10 @@ class GatewayConfigStore(context: Context) {
             .putString(KEY_E2EE_KEY, cfg.e2eeKeyB64.trim())
             .putBoolean(KEY_RELAY_ONLY, cfg.relayOnly)
             .putBoolean(KEY_AUTO_START, cfg.autoStart)
+            .putFloat(
+                KEY_UPLINK_GAIN,
+                cfg.uplinkGain.coerceIn(GatewayConfig.MIN_UPLINK_GAIN, GatewayConfig.MAX_UPLINK_GAIN),
+            )
             .apply()
     }
 
@@ -83,5 +95,6 @@ class GatewayConfigStore(context: Context) {
         private const val KEY_E2EE_KEY = "e2ee_key"
         private const val KEY_RELAY_ONLY = "relay_only"
         private const val KEY_AUTO_START = "auto_start"
+        private const val KEY_UPLINK_GAIN = "uplink_gain"
     }
 }
