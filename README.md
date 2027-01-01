@@ -81,3 +81,6 @@ All Go and Android builds/tests run inside Docker to keep the host clean:
    - Open **VoLTE Bridge** → **Settings** → **Grant Core Perms** and **Allow Lock-Screen Full-Screen Calls**.
    - Tap **Scan Pairing QR** and scan the QR off the Galaxy A51 screen.
    - *(Optional FCM wake)*: Place `google-services.json` in `android/app-client/` at build time or tap **Import google-services.json** in **Settings**, then toggle **FCM High-Priority Wake**.
+
+## License
+Licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE). All versions of this project, including all prior commits, are licensed under GPLv3.
